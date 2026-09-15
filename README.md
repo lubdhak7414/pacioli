@@ -26,6 +26,8 @@ Record expenses, track income, manage budgets, and generate tax reports — all 
 
 **The AI never touches your numbers.** All math is computed by Python. The LLM only proposes transactions; you approve or reject them. Every change is reversible.
 
+![Pacioli dashboard](docs/dashboard.png)
+
 ---
 
 ## Quick start
