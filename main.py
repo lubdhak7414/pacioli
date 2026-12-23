@@ -13,6 +13,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import aiosqlite
 from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request
@@ -173,8 +174,13 @@ async def rate_limit_handler(request: Request, exc: RateLimitExceeded):
 async def block_cross_site_writes(request: Request, call_next):
     """Browsers send simple POSTs cross-site without a preflight, so withholding
     CORS alone would not stop another page from approving a proposal."""
-    if (request.method not in ("GET", "HEAD", "OPTIONS")
-            and request.headers.get("sec-fetch-site") in ("cross-site", "same-site")):
+    site = request.headers.get("sec-fetch-site")
+    origin = request.headers.get("origin")
+    if site is None and origin is not None:
+        # Browsers omit Sec-Fetch-Site on plain http outside localhost (LAN use).
+        if urlsplit(origin).netloc != request.headers.get("host"):
+            site = "cross-site"
+    if request.method not in ("GET", "HEAD", "OPTIONS") and site in ("cross-site", "same-site"):
         return JSONResponse(status_code=403, content={"detail": "Cross-site request blocked."})
     return await call_next(request)
 
