@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from calendar import monthrange
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Optional
@@ -535,7 +536,7 @@ async def get_monthly_summary(year: int, month: int) -> dict:
         month_str = f"{year}-{month:02d}"
         cursor = await db.execute(
             """SELECT type, COALESCE(SUM(amount), 0)
-               FROM transactions WHERE date LIKE ?
+               FROM transactions WHERE date LIKE ? AND transfer_pair_id IS NULL
                GROUP BY type""",
             (f"{month_str}%",),
         )
@@ -553,7 +554,7 @@ async def get_category_breakdown(year: int, month: int) -> list[dict]:
             """SELECT c.name, c.icon, COALESCE(SUM(ABS(t.amount)), 0) as total
                FROM transactions t
                LEFT JOIN categories c ON t.category_id = c.id
-               WHERE t.date LIKE ? AND t.type = 'expense'
+               WHERE t.date LIKE ? AND t.type = 'expense' AND t.transfer_pair_id IS NULL
                GROUP BY t.category_id
                ORDER BY total DESC""",
             (f"{month_str}%",),
@@ -700,26 +701,16 @@ async def advance_recurring(recurring_id: int, frequency: str, current_date: str
     """Advance next_date based on frequency."""
     from datetime import timedelta
     d = datetime.strptime(current_date, "%Y-%m-%d")
+    months = {"monthly": 1, "quarterly": 3, "yearly": 12}
     if frequency == "weekly":
         d += timedelta(weeks=1)
     elif frequency == "biweekly":
         d += timedelta(weeks=2)
-    elif frequency == "monthly":
-        month = d.month + 1
-        year = d.year
-        if month > 12:
-            month = 1
-            year += 1
-        d = d.replace(year=year, month=month)
-    elif frequency == "quarterly":
-        month = d.month + 3
-        year = d.year
-        while month > 12:
-            month -= 12
-            year += 1
-        d = d.replace(year=year, month=month)
-    elif frequency == "yearly":
-        d = d.replace(year=d.year + 1)
+    elif frequency in months:
+        year, month = divmod(d.year * 12 + d.month - 1 + months[frequency], 12)
+        # Clamp to month end: there is no 31 February.
+        day = min(d.day, monthrange(year, month + 1)[1])
+        d = d.replace(year=year, month=month + 1, day=day)
     async with _conn() as db:
         await db.execute(
             "UPDATE recurring_transactions SET next_date = ? WHERE id = ?",
@@ -838,28 +829,40 @@ async def get_tax_summary(year: int) -> dict:
             """SELECT tt.tag, COALESCE(SUM(ABS(t.amount)), 0) as total, COUNT(*) as count
                FROM tax_tags tt
                JOIN transactions t ON tt.transaction_id = t.id
-               WHERE t.date LIKE ?
+               WHERE t.date LIKE ? AND t.transfer_pair_id IS NULL
                GROUP BY tt.tag""",
             (f"{year}%",),
         )
         by_tag = {row[0]: {"total": row[1], "count": row[2]} for row in await cursor.fetchall()}
 
+        # Only money spent can be deducted: income tagged "business" must not
+        # be subtracted from income.
+        cursor = await db.execute(
+            """SELECT tt.tag, COALESCE(SUM(ABS(t.amount)), 0)
+               FROM tax_tags tt
+               JOIN transactions t ON tt.transaction_id = t.id
+               WHERE t.date LIKE ? AND t.type = 'expense' AND t.transfer_pair_id IS NULL
+               GROUP BY tt.tag""",
+            (f"{year}%",),
+        )
+        spent = {row[0]: row[1] for row in await cursor.fetchall()}
+
         # Total income
         cursor = await db.execute(
-            "SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE date LIKE ? AND type = 'income'",
+            "SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE date LIKE ? AND type = 'income' AND transfer_pair_id IS NULL",
             (f"{year}%",),
         )
         total_income = (await cursor.fetchone())[0]
 
         # Total expenses
         cursor = await db.execute(
-            "SELECT COALESCE(SUM(ABS(amount)), 0) FROM transactions WHERE date LIKE ? AND type = 'expense'",
+            "SELECT COALESCE(SUM(ABS(amount)), 0) FROM transactions WHERE date LIKE ? AND type = 'expense' AND transfer_pair_id IS NULL",
             (f"{year}%",),
         )
         total_expenses = (await cursor.fetchone())[0]
 
-        total_deductible = by_tag.get("deductible", {}).get("total", 0)
-        total_business = by_tag.get("business", {}).get("total", 0)
+        total_deductible = spent.get("deductible", 0)
+        total_business = spent.get("business", 0)
         taxable_income = total_income - total_deductible - total_business
 
         return {

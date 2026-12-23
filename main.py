@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import logging
 import json
+import math
 import re
 import shutil
 import time
@@ -13,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 import aiosqlite
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, FileResponse
 from pydantic import BaseModel, field_validator
@@ -958,8 +959,9 @@ async def list_recurring(_auth: None = Depends(require_auth)):
 
 @app.post("/api/recurring", summary="Create recurring transaction")
 async def create_recurring_endpoint(account_id: int, category_id: int, description: str,
-                                     amount: float, tx_type: str, frequency: str,
+                                     tx_type: str, frequency: str,
                                      next_date: str,
+                                     amount: float = Query(..., allow_inf_nan=False),
                                      _auth: None = Depends(require_auth)):
     rid = await db.create_recurring(account_id, category_id, description, amount, tx_type, frequency, next_date)
     return {"id": rid}
@@ -967,7 +969,8 @@ async def create_recurring_endpoint(account_id: int, category_id: int, descripti
 
 @app.put("/api/recurring/{recurring_id}", summary="Update recurring transaction")
 async def update_recurring_endpoint(recurring_id: int, description: str = None,
-                                     amount: float = None, frequency: str = None,
+                                     amount: float = Query(None, allow_inf_nan=False),
+                                     frequency: str = None,
                                      next_date: str = None, is_active: int = None,
                                      category_id: int = None, account_id: int = None,
                                      _auth: None = Depends(require_auth)):
@@ -995,9 +998,13 @@ async def execute_recurring_endpoint(recurring_id: int, _auth: None = Depends(re
     if not item:
         raise HTTPException(404, "Recurring transaction not found")
     today = datetime.utcnow().strftime("%Y-%m-%d")
+    # Balances are a plain SUM(amount), so money going out must be negative.
+    amount = abs(item["amount"])
+    if item["type"] == "expense":
+        amount = -amount
     await db.insert_transaction(
         proposal_id=None, account_id=item["account_id"], category_id=item["category_id"],
-        date=today, description=item["description"], amount=item["amount"],
+        date=today, description=item["description"], amount=amount,
         tx_type=item["type"],
     )
     await db.advance_recurring(recurring_id, item["frequency"], today)
@@ -1017,7 +1024,8 @@ async def list_budgets(year: int = None, month: int = None,
 
 
 @app.post("/api/budgets", summary="Set budget for a category")
-async def set_budget_endpoint(category_id: int, amount: float,
+async def set_budget_endpoint(category_id: int,
+                               amount: float = Query(..., allow_inf_nan=False),
                                year: int = None, month: int = None,
                                _auth: None = Depends(require_auth)):
     if not year or not month:
@@ -1037,7 +1045,8 @@ async def delete_budget_endpoint(budget_id: int, _auth: None = Depends(require_a
 
 @app.post("/api/transfers", summary="Create a transfer between accounts")
 async def create_transfer_endpoint(from_account_id: int, to_account_id: int,
-                                    amount: float, description: str,
+                                    description: str,
+                                    amount: float = Query(..., allow_inf_nan=False),
                                     date: str = None,
                                     _auth: None = Depends(require_auth)):
     if from_account_id == to_account_id:
@@ -1245,7 +1254,7 @@ async def delete_csv_profile_endpoint(profile_id: int, _auth: None = Depends(req
 
 
 @app.post("/api/csv/preview", summary="Parse CSV and preview first rows")
-async def csv_preview(csv_text: str, delimiter: str = ",",
+async def csv_preview(csv_text: str = Form(...), delimiter: str = Form(","),
                       _auth: None = Depends(require_auth)):
     import csv
     import io
@@ -1263,12 +1272,13 @@ async def csv_preview(csv_text: str, delimiter: str = ",",
 
 
 @app.post("/api/csv/import", summary="Import CSV transactions")
-async def csv_import(csv_text: str, delimiter: str = ",",
-                     date_col: int = 0, desc_col: int = 1, amount_col: int = 2,
-                     account_id: int = None, category_id: int = None,
-                     date_format: str = "YYYY-MM-DD",
-                     amount_positive: str = "positive",
-                     profile_name: str = None,
+async def csv_import(csv_text: str = Form(...), delimiter: str = Form(","),
+                     date_col: int = Form(0), desc_col: int = Form(1),
+                     amount_col: int = Form(2),
+                     account_id: int = Form(None), category_id: int = Form(None),
+                     date_format: str = Form("YYYY-MM-DD"),
+                     amount_positive: str = Form("positive"),
+                     profile_name: str = Form(None),
                      _auth: None = Depends(require_auth)):
     import csv
     import io
@@ -1315,6 +1325,8 @@ async def csv_import(csv_text: str, delimiter: str = ",",
             # Parse amount
             amount_str = row[amount_col].strip().replace("$", "").replace(",", "") if amount_col < len(row) else "0"
             amount = float(amount_str)
+            if not math.isfinite(amount):
+                raise ValueError("amount is not a finite number")
             if amount_positive == "absolute":
                 # Heuristic: negative if description contains certain keywords
                 neg_words = ["payment", "purchase", "debit", "fee", "charge", "withdrawal"]
