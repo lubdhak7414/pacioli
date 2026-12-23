@@ -14,7 +14,6 @@ from pathlib import Path
 
 import aiosqlite
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, FileResponse
 from pydantic import BaseModel, field_validator
 from slowapi import Limiter
@@ -162,13 +161,18 @@ async def rate_limit_handler(request: Request, exc: RateLimitExceeded):
         content={"detail": "Too many requests. Please slow down."},
     )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# No CORS headers: the UI is served from this origin, and allowing others would
+# let any website read the books of a local, password-less install.
+
+@app.middleware("http")
+async def block_cross_site_writes(request: Request, call_next):
+    """Browsers send simple POSTs cross-site without a preflight, so withholding
+    CORS alone would not stop another page from approving a proposal."""
+    if (request.method not in ("GET", "HEAD", "OPTIONS")
+            and request.headers.get("sec-fetch-site") in ("cross-site", "same-site")):
+        return JSONResponse(status_code=403, content={"detail": "Cross-site request blocked."})
+    return await call_next(request)
+
 
 from fastapi.staticfiles import StaticFiles
 app.mount("/static", StaticFiles(directory="static"), name="static")
