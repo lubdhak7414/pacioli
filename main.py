@@ -1,5 +1,6 @@
 """Pacioli — FastAPI backend with human-in-the-loop approval."""
 
+import ast
 import asyncio
 import contextvars
 import logging
@@ -46,6 +47,9 @@ class _RequestIdFilter(logging.Filter):
         return True
 
 logging.getLogger().addFilter(_RequestIdFilter())
+
+# Serialises ledger writes with their snapshot bookkeeping (approve / restore).
+_ledger_write_lock = asyncio.Lock()
 
 # ── Rate limiting ──────────────────────────────────────────────────
 limiter = Limiter(key_func=get_remote_address)
@@ -416,6 +420,21 @@ async def list_proposals(limit: int = 10, offset: int = 0,
     return {"proposals": proposals, "total": total}
 
 
+def _describe_new_value(act: dict) -> str:
+    """Human-readable form of exactly what approving an action will write."""
+    def row(values):
+        return " | ".join("" if v is None else str(v) for v in values)
+
+    if act["operation"] == "insert_row":
+        return row(act.get("values") or [])
+    if act["operation"] == "write_range":
+        return "; ".join(row(r) for r in act.get("values_2d") or [])
+    if act["operation"] == "write_formula":
+        return act.get("formula") or ""
+    value = act.get("new_value")
+    return "" if value is None else str(value)
+
+
 @app.get("/api/proposals/{proposal_id}", response_model=ProposalDetail,
          summary="Fetch a proposal for preview")
 async def get_proposal(proposal_id: int,
@@ -426,7 +445,7 @@ async def get_proposal(proposal_id: int,
 
     preview_actions = []
     for act in proposal["actions"]:
-        old_val = None
+        old_val = act.get("old_value")
         if act.get("cell_ref") and act["operation"] in ("write_cell", "write_formula"):
             wb = ledger_engine.get_workbook(data_only=True)
             try:
@@ -438,8 +457,8 @@ async def get_proposal(proposal_id: int,
                 wb.close()
         preview_actions.append({
             **act,
-            "old_value_display": act.get("old_value", old_val),
-            "new_value_display": act.get("new_value", act.get("formula", "")),
+            "old_value_display": old_val,
+            "new_value_display": _describe_new_value(act),
         })
 
     # Build highlight map: sheet → list of cell refs that will change
@@ -462,6 +481,14 @@ async def get_proposal(proposal_id: int,
     )
 
 
+def _audit_value(act: dict):
+    for key in ("new_value", "formula", "values", "values_2d"):
+        value = act.get(key)
+        if value is not None:
+            return json.dumps(value) if isinstance(value, list) else value
+    return None
+
+
 @app.post("/api/proposals/{proposal_id}/approve", response_model=ApprovalResponse,
           summary="Approve and execute a proposal")
 async def approve_proposal(proposal_id: int,
@@ -477,27 +504,28 @@ async def approve_proposal(proposal_id: int,
             409, f"Proposal is already '{proposal['status']}', not 'pending'."
         )
 
-    try:
-        # The snapshot is captured inside the lock by execute_actions, so it is a
-        # consistent pre-execution state for undo.
-        snapshot, change_log = ledger_engine.execute_actions(proposal["actions"])
-    except ledger_engine.LockTimeout:
-        # Nothing was written (the atomic save never ran); let the user retry.
-        await db.reset_proposal_pending(proposal_id)
-        raise HTTPException(
-            409, "The ledger is busy right now. Please try again in a moment."
-        )
-    except Exception as e:
-        logger.error("Execution failed for proposal %d: %s", proposal_id, e)
-        await db.update_proposal_status(proposal_id, "failed", str(e))
-        await db.insert_chat_message(
-            "assistant",
-            f"Proposal #{proposal_id} execution failed: {e}",
-            proposal_id=proposal_id,
-        )
-        return ApprovalResponse(success=False, message=f"Execution failed: {e}")
+    async with _ledger_write_lock:
+        try:
+            # The snapshot is captured inside the lock by execute_actions, so it is a
+            # consistent pre-execution state for undo.
+            snapshot, change_log = ledger_engine.execute_actions(proposal["actions"])
+        except ledger_engine.LockTimeout:
+            # Nothing was written (the atomic save never ran); let the user retry.
+            await db.reset_proposal_pending(proposal_id)
+            raise HTTPException(
+                409, "The ledger is busy right now. Please try again in a moment."
+            )
+        except Exception as e:
+            logger.error("Execution failed for proposal %d: %s", proposal_id, e)
+            await db.update_proposal_status(proposal_id, "failed", str(e))
+            await db.insert_chat_message(
+                "assistant",
+                f"Proposal #{proposal_id} execution failed: {e}",
+                proposal_id=proposal_id,
+            )
+            return ApprovalResponse(success=False, message=f"Execution failed: {e}")
 
-    await db.save_snapshot(proposal_id, snapshot)
+        await db.save_snapshot(proposal_id, snapshot)
     # Persist an audit trail of what was executed (item 2.9)
     for idx, act in enumerate(proposal["actions"]):
         await db.insert_audit_log(
@@ -506,8 +534,7 @@ async def approve_proposal(proposal_id: int,
             sheet=act.get("sheet", ""),
             cell_ref=act.get("cell_ref"),
             old_value=act.get("old_value"),
-            new_value=act.get("new_value") or act.get("formula")
-            or act.get("values"),
+            new_value=_audit_value(act),
         )
     await db.insert_chat_message(
         "assistant",
@@ -529,10 +556,10 @@ async def reject_proposal(proposal_id: int,
     proposal = await db.get_proposal(proposal_id)
     if not proposal:
         raise HTTPException(404, "Proposal not found")
-    if proposal["status"] != "pending":
-        raise HTTPException(409, f"Proposal is '{proposal['status']}', not 'pending'.")
-
-    await db.update_proposal_status(proposal_id, "rejected")
+    # Atomic: a concurrent approval must not be relabelled as rejected.
+    if not await db.reject_proposal_atomic(proposal_id):
+        current = await db.get_proposal(proposal_id)
+        raise HTTPException(409, f"Proposal is '{current['status']}', not 'pending'.")
     await db.insert_chat_message(
         "assistant",
         f"Proposal #{proposal_id} rejected. No edits were made to the ledger.",
@@ -550,15 +577,25 @@ async def restore_proposal(proposal_id: int,
     if not proposal:
         raise HTTPException(404, "Proposal not found")
 
-    snapshot = await db.get_snapshot(proposal_id)
-    if snapshot is None:
-        raise HTTPException(404, "No snapshot available for this proposal.")
+    async with _ledger_write_lock:
+        snapshot = await db.get_snapshot(proposal_id)
+        if snapshot is None:
+            raise HTTPException(404, "No snapshot available for this proposal.")
 
-    try:
-        ledger_engine.restore_snapshot(snapshot)
-    except Exception as e:
-        logger.error("Restore failed for proposal %d: %s", proposal_id, e)
-        raise HTTPException(500, f"Restore failed: {e}")
+        # A snapshot is the whole workbook, so restoring an older one would also
+        # silently erase every change approved after it.
+        newer = await db.get_newer_snapshot_proposal(proposal_id)
+        if newer is not None:
+            raise HTTPException(
+                409, f"Undo proposal #{newer} first: it was applied after this one."
+            )
+
+        try:
+            ledger_engine.restore_snapshot(snapshot)
+        except Exception as e:
+            logger.error("Restore failed for proposal %d: %s", proposal_id, e)
+            raise HTTPException(500, f"Restore failed: {e}")
+        await db.delete_snapshot(proposal_id)
 
     await db.insert_audit_log(
         proposal_id=proposal_id, action_index=-1, sheet="*",
@@ -635,7 +672,11 @@ def _parse_transaction_row(new_value: str) -> dict:
     GeneralLedger columns: Date, Ref, Description, Account, AccountName, Debit, Credit, Balance
     """
     try:
-        vals = json.loads(new_value.replace("'", '"'))
+        try:
+            vals = json.loads(new_value)
+        except json.JSONDecodeError:
+            # Rows written by earlier versions hold a Python repr of the list.
+            vals = ast.literal_eval(new_value)
         if not isinstance(vals, list):
             return {}
         return {
@@ -647,7 +688,7 @@ def _parse_transaction_row(new_value: str) -> dict:
             "debit": vals[5] if len(vals) > 5 else 0,
             "credit": vals[6] if len(vals) > 6 else 0,
         }
-    except (json.JSONDecodeError, TypeError, IndexError):
+    except (ValueError, SyntaxError, TypeError, IndexError):
         return {}
 
 
@@ -661,6 +702,8 @@ async def get_transactions(limit: int = 50, search: str = "",
             FROM audit_log a
             LEFT JOIN proposals p ON a.proposal_id = p.id
             WHERE a.action_index >= 0
+              AND a.proposal_id NOT IN
+                  (SELECT proposal_id FROM audit_log WHERE action_index = -1)
         """
         params = []
         if search:
@@ -815,6 +858,8 @@ async def download_transactions_csv(_auth: None = Depends(require_auth)):
             FROM audit_log a
             LEFT JOIN proposals p ON a.proposal_id = p.id
             WHERE a.action_index >= 0
+              AND a.proposal_id NOT IN
+                  (SELECT proposal_id FROM audit_log WHERE action_index = -1)
             ORDER BY a.id DESC
         """)
         rows = await cursor.fetchall()

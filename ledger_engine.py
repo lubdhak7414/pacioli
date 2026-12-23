@@ -2,6 +2,7 @@
 
 import contextlib
 import logging
+import math
 import os
 import time
 from openpyxl import load_workbook
@@ -277,6 +278,32 @@ def _check_double_entry(actions: list[dict]):
             )
 
 
+def _gl_totals(wb) -> tuple[int, int]:
+    """Return (debits - credits in cents, count of unusable amount cells).
+
+    Measured on the workbook itself, so it covers every operation type and does
+    not depend on anything the proposal says about itself.
+    """
+    if "GeneralLedger" not in wb.sheetnames:
+        return 0, 0
+    ws = wb["GeneralLedger"]
+    headers = {str(c.value).strip().lower(): c.column for c in ws[1] if c.value}
+    net = bad = 0
+    for name, sign in (("debit", 1), ("credit", -1)):
+        col = headers.get(name)
+        if not col:
+            continue
+        for r in range(2, ws.max_row + 1):
+            v = ws.cell(r, col).value
+            if v is None or v == "":
+                continue
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                net += sign * round(v * 100)
+            else:
+                bad += 1
+    return net, bad
+
+
 # ── Execute ───────────────────────────────────────────────────────
 
 def execute_actions(actions: list[dict]) -> tuple[bytes, list[str]]:
@@ -298,6 +325,8 @@ def execute_actions(actions: list[dict]) -> tuple[bytes, list[str]]:
         valid_accounts = get_valid_accounts(wb)
 
         try:
+            net_before, bad_before = _gl_totals(wb)
+
             for action in actions:
                 op = action["operation"]
                 sheet = action["sheet"]
@@ -354,6 +383,10 @@ def execute_actions(actions: list[dict]) -> tuple[bytes, list[str]]:
                 elif op == "insert_row":
                     row_idx = action["row_index"]
                     values = action["values"]
+                    if not 2 <= row_idx <= ws.max_row + 10:
+                        raise ValueError(
+                            f"Row {row_idx} is outside the data area of '{sheet}'."
+                        )
                     # Validate account number (column D = 0-based index 3) against ChartOfAccounts
                     if valid_accounts and len(values) > 3 and values[3] is not None:
                         acct = str(values[3]).strip()
@@ -375,6 +408,16 @@ def execute_actions(actions: list[dict]) -> tuple[bytes, list[str]]:
 
                 else:
                     raise ValueError(f"Unknown operation: {op}")
+
+            # The books must still balance (or be newly balanced) before saving.
+            net_after, bad_after = _gl_totals(wb)
+            if bad_after > bad_before:
+                raise ValueError("Double-entry violation: Debit/Credit must be numbers.")
+            if net_after not in (net_before, 0):
+                raise ValueError(
+                    "Double-entry violation: this change would leave debits and credits "
+                    f"off by {abs(net_after - net_before) / 100:.2f}."
+                )
 
             # Recompute the running balance on any GeneralLedger we touched (item 1.2)
             if "GeneralLedger" in modified_sheets:

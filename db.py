@@ -272,6 +272,17 @@ async def approve_proposal_atomic(proposal_id: int) -> bool:
         return cursor.rowcount > 0
 
 
+async def reject_proposal_atomic(proposal_id: int) -> bool:
+    """Atomically transition pending -> rejected. Returns True if the update succeeded."""
+    async with _conn() as db:
+        cursor = await db.execute(
+            """UPDATE proposals SET status = 'rejected', rejected_at = ?
+               WHERE id = ? AND status = 'pending'""",
+            (datetime.utcnow().isoformat(), proposal_id),
+        )
+        return cursor.rowcount > 0
+
+
 async def update_proposal_status(proposal_id: int, status: str,
                                   error_message: Optional[str] = None):
     async with _conn() as db:
@@ -303,6 +314,26 @@ async def get_snapshot(proposal_id: int) -> Optional[bytes]:
         )
         row = await cursor.fetchone()
         return row[0] if row else None
+
+
+async def get_newer_snapshot_proposal(proposal_id: int) -> Optional[int]:
+    """Return the latest proposal applied after this one and not yet undone."""
+    async with _conn() as db:
+        cursor = await db.execute(
+            """SELECT proposal_id FROM ledger_snapshots
+               WHERE id > (SELECT MAX(id) FROM ledger_snapshots WHERE proposal_id = ?)
+               ORDER BY id DESC LIMIT 1""",
+            (proposal_id,),
+        )
+        row = await cursor.fetchone()
+        return row[0] if row else None
+
+
+async def delete_snapshot(proposal_id: int):
+    async with _conn() as db:
+        await db.execute(
+            "DELETE FROM ledger_snapshots WHERE proposal_id = ?", (proposal_id,)
+        )
 
 
 async def save_snapshot(proposal_id: int, snapshot_bytes: bytes):
