@@ -677,7 +677,8 @@ def _parse_transaction_row(new_value: str) -> dict:
         except json.JSONDecodeError:
             # Rows written by earlier versions hold a Python repr of the list.
             vals = ast.literal_eval(new_value)
-        if not isinstance(vals, list):
+        # A write_range block is a list of rows, not one transaction.
+        if not isinstance(vals, list) or any(isinstance(v, list) for v in vals):
             return {}
         return {
             "date": str(vals[0]) if len(vals) > 0 else "",
