@@ -39,6 +39,10 @@ def test_transfers_are_not_income_or_expense(client):
     assert (summary["total_income"], summary["total_expenses"]) == (0, 0)
     assert client.get("/api/dashboard").json()["by_category"] == []
     assert client.get("/api/tax/summary").json()["total_income"] == 0
+    assert client.get("/api/tax/transactions").json()["transactions"] == []
+    client.post("/api/budgets", params=dict(category_id=3, amount=500))
+    client.post("/api/transactions/1/categorize", params=dict(category_id=3))
+    assert client.get("/api/budgets").json()["budgets"][0]["spent"] == 0
     assert _balances(client) == {1: -100, 2: 100}
 
 
@@ -65,3 +69,15 @@ def test_non_finite_amounts_rejected(client, amount):
     res = client.post("/api/transfers", params=dict(
         from_account_id=1, to_account_id=2, amount=amount, description="x"))
     assert res.status_code == 422
+
+
+def test_non_finite_reminder_amount_rejected(client):
+    res = client.post("/api/reminders", params=dict(
+        title="x", due_date="2026-01-01", amount="inf"))
+    assert res.status_code == 422
+
+
+def test_csv_import_skips_blank_lines(client):
+    res = client.post("/api/csv/import", data={
+        "csv_text": "\nDate,Description,Amount\n\n2026-01-02,Coffee,-4.50\n", "account_id": "1"})
+    assert res.json() == {"success": True, "imported": 1, "skipped": 0}

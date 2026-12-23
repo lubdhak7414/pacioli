@@ -792,6 +792,7 @@ async def get_budget_status(year: int, month: int) -> list[dict]:
                LEFT JOIN categories c ON b.category_id = c.id
                LEFT JOIN transactions t ON t.category_id = b.category_id
                    AND t.date LIKE ? AND t.type = 'expense'
+                   AND t.transfer_pair_id IS NULL
                WHERE b.year = ? AND b.month = ?
                GROUP BY b.id
                ORDER BY c.name""",
@@ -916,7 +917,7 @@ async def get_tagged_transactions(year: int, tag: str = None) -> list[dict]:
             LEFT JOIN tax_tags tt ON t.id = tt.transaction_id
             LEFT JOIN categories c ON t.category_id = c.id
             LEFT JOIN accounts a ON t.account_id = a.id
-            WHERE t.date LIKE ?
+            WHERE t.date LIKE ? AND t.transfer_pair_id IS NULL
         """
         params: list = [f"{year}%"]
         if tag:

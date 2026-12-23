@@ -1171,7 +1171,8 @@ async def list_reminders(_auth: None = Depends(require_auth)):
 
 
 @app.post("/api/reminders", summary="Create a reminder")
-async def create_reminder_endpoint(title: str, due_date: str, amount: float = None,
+async def create_reminder_endpoint(title: str, due_date: str,
+                                    amount: float = Query(None, allow_inf_nan=False),
                                     recurring_id: int = None, notify_days: int = 3,
                                     _auth: None = Depends(require_auth)):
     rid = await db.create_reminder(title, due_date, amount, recurring_id, notify_days)
@@ -1340,7 +1341,7 @@ async def csv_import(csv_text: str = Form(...), delimiter: str = Form(","),
                                      amount_col, 1, date_format, amount_positive)
 
     reader = csv.reader(io.StringIO(csv_text), delimiter=delimiter)
-    rows = list(reader)
+    rows = [row for row in reader if row]  # blank lines parse as empty rows
     if not rows:
         return {"success": False, "message": "Empty CSV"}
 
