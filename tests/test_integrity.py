@@ -28,6 +28,8 @@ def _pair(amount):
     [_row(1, 500, 0), _row(2, 0, 500)],
     [{"operation": "write_cell", "sheet": "GeneralLedger", "cell_ref": "F3",
       "new_value": 9999, "context": "fix amount"}],
+    [{"operation": "write_range", "sheet": "GeneralLedger", "start_cell": "A900000",
+      "end_cell": "A900000", "values_2d": [["x"]]}],
 ])
 def test_unbalancing_or_invalid_writes_leave_ledger_untouched(ledger, actions):
     before = ledger_engine.take_snapshot()
@@ -79,3 +81,14 @@ def test_reject_does_not_overwrite_an_approval(ledger, client, monkeypatch):
     monkeypatch.setattr(db, "get_proposal", stale_get)
     assert client.post(f"/api/proposals/{pid}/reject").status_code == 409
     assert client.portal.call(real_get, pid)["status"] == "executed"
+
+
+def test_range_write_is_not_listed_as_a_garbled_transaction(ledger, client):
+    rows = [["2026-01-05", "T", "d", "1010", "Cash", 5, 0, 0],
+            ["2026-01-05", "T", "d", "4100", "Service Revenue", 0, 5, 0]]
+    pid = _propose(client, [CellAction(
+        operation="write_range", sheet="GeneralLedger", start_cell="A9",
+        end_cell="H10", values_2d=rows).model_dump()])
+    assert client.post(f"/api/proposals/{pid}/approve").json()["success"]
+    tx = client.get("/api/transactions").json()["transactions"][0]
+    assert (tx["date"], tx["description"]) == ("", "msg")

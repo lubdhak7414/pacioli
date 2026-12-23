@@ -367,6 +367,7 @@ def execute_actions(actions: list[dict]) -> tuple[bytes, list[str]]:
                     values = action["values_2d"]
                     from openpyxl.utils import range_boundaries
                     min_col, min_row, _, _ = range_boundaries(f"{start}:{end}")
+                    _validate_cell_bounds(ws, f"A{min_row + len(values) - 1}")
                     for r_idx, row_data in enumerate(values):
                         for c_idx, val in enumerate(row_data):
                             if isinstance(val, float):
