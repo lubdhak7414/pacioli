@@ -236,6 +236,31 @@ function showToast(message, type, onUndo) {
 }
 
 // Status badge
+function fmtNum(v) {
+  if (v == null || v === "") return "";
+  var n = parseFloat(v);
+  if (isNaN(n)) return escHtml(v);
+  return n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+// Quoted fields may hold commas, quotes and newlines.
+function parseCSV(text) {
+  var rows = [], row = [], cell = "", quoted = false;
+  for (var i = 0; i < text.length; i++) {
+    var c = text[i];
+    if (quoted) {
+      if (c !== '"') cell += c;
+      else if (text[i + 1] === '"') { cell += '"'; i++; }
+      else quoted = false;
+    } else if (c === '"') quoted = true;
+    else if (c === ",") { row.push(cell); cell = ""; }
+    else if (c === "\n") { row.push(cell); rows.push(row); row = []; cell = ""; }
+    else if (c !== "\r") cell += c;
+  }
+  if (cell || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+
 function statusBadge(status) {
   var map = {
     pending:  "badge-pending",
@@ -485,7 +510,7 @@ async function loadProposal(id) {
     var isPending = p.status === "pending";
     var statusHtml = isPending
       ? '<span class="inline-block w-3 h-3 rounded-full bg-ledger-warn animate-pulse"></span><span class="text-sm font-medium text-ledger-warn">Pending Approval</span>'
-      : '<span class="text-sm font-medium text-gray-400">Status:</span>' + statusBadge(p.status);
+      : '<span class="text-sm font-medium text-gray-400">Status:</span>' + statusBadge(p.undone ? "undone" : p.status);
 
     var buttonsHtml;
     if (isPending) {
@@ -493,6 +518,8 @@ async function loadProposal(id) {
           '<button id="approveBtn" onclick="approveProposal(' + p.id + ')" class="btn-success flex-1 py-3 rounded-xl text-sm transition">Approve &amp; Execute</button>' +
           '<button onclick="rejectProposal(' + p.id + ')" class="btn-danger flex-1 py-3 rounded-xl text-sm transition">Reject</button>' +
         '</div>';
+    } else if (p.undone) {
+      buttonsHtml = '<div id="approvalButtons"><p class="text-sm text-gray-500">This proposal was executed, then was undone.</p></div>';
     } else if (p.status === "executed") {
       buttonsHtml = '<div id="approvalButtons">' +
           '<p class="text-sm text-gray-500 mb-2">This proposal was executed.</p>' +
@@ -678,7 +705,7 @@ async function loadHistory(reset) {
       return (
         '<div class="history-item flex items-center gap-2 p-2 cursor-pointer text-xs" onclick="loadProposal(' + p.id + ')">' +
           '<span class="font-mono text-gray-600 shrink-0">#' + p.id + '</span>' +
-          statusBadge(p.status) +
+          statusBadge(p.undone ? "undone" : p.status) +
           '<span class="text-gray-400 flex-1 truncate ml-1">' + escHtml(truncated) + '</span>' +
         '</div>'
       );
@@ -795,13 +822,6 @@ async function loadLedgerPreview(sheet) {
       return '<th class="' + cls + '" style="color: var(--text-muted);">' + escHtml(h) + '</th>';
     }).join("") + '</tr>';
 
-    function fmtNum(v) {
-      if (v == null || v === "") return "";
-      var n = parseFloat(v);
-      if (isNaN(n)) return escHtml(v);
-      return n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    }
-
     var tbody = data.rows.map(function(row) {
       return '<tr class="hover:bg-ledger-surface/50">' + row.map(function(cell, i) {
         if (numericCols[i]) {
@@ -858,6 +878,7 @@ async function restoreProposal(id) {
     if (res.ok && data.success) {
       showToast("Ledger restored (before #" + id + ")", "success");
       addMessage("assistant", "Ledger restored to the state before proposal #" + id + ".");
+      loadProposal(id);
       if (!document.getElementById("ledgerView").classList.contains("hidden")) loadLedgerPreview();
       if (historyOpen) loadHistory(true);
     } else {
@@ -1139,14 +1160,9 @@ async function showInteractiveReport(reportType, btn) {
   try {
     var res = await apiFetch("/api/reports/" + reportType + "/csv");
     var text = await res.text();
-    var lines = text.trim().split("\n");
-    if (lines.length < 2) { btn.textContent = "No data"; return; }
-    var headers = lines[0].split(",");
-    var rows = [];
-    for (var i = 1; i < lines.length; i++) {
-      var cells = lines[i].split(",");
-      rows.push(cells);
-    }
+    var rows = parseCSV(text.trim());
+    if (rows.length < 2) { btn.textContent = "No data"; return; }
+    var headers = rows.shift();
 
     // Detect numeric columns
     var numCols = headers.map(function(h) { return /amount|debit|credit|total|balance|net/i.test(h); });
@@ -1234,7 +1250,7 @@ async function loadDashboard() {
     var accountsHtml = (d.accounts || []).map(function(a) {
       var color = a.balance >= 0 ? "var(--success)" : "var(--danger)";
       return '<div class="dash-card"><p class="text-xs" style="color:var(--text-muted);">' + escHtml(a.name) + '</p>' +
-        '<p class="text-lg font-bold font-mono mt-1" style="color:' + color + ';">$' + Math.abs(a.balance).toLocaleString(undefined,{minimumFractionDigits:2}) + '</p>' +
+        '<p class="text-lg font-bold font-mono mt-1" style="color:' + color + ';">' + (a.balance < 0 ? "-" : "") + '$' + Math.abs(a.balance).toLocaleString(undefined,{minimumFractionDigits:2}) + '</p>' +
         '<p class="text-xs mt-0.5" style="color:var(--text-muted);">' + escHtml(a.type) + '</p></div>';
     }).join("");
     if (d.accounts && d.accounts.length >= 2) {
@@ -1338,7 +1354,7 @@ async function loadAccounts() {
             '<p class="text-xs" style="color: var(--text-muted);">' + escHtml(a.type) + ' &middot; ' + escHtml(a.currency) + '</p>' +
           '</div>' +
           '<div class="text-right">' +
-            '<p class="text-sm font-bold font-mono" style="color: ' + color + ';">$' + Math.abs(bal).toLocaleString(undefined, {minimumFractionDigits: 2}) + '</p>' +
+            '<p class="text-sm font-bold font-mono" style="color: ' + color + ';">' + (bal < 0 ? "-" : "") + '$' + Math.abs(bal).toLocaleString(undefined, {minimumFractionDigits: 2}) + '</p>' +
             '<button onclick="deleteAccount(' + a.id + ')" class="text-xs mt-1" style="color: var(--danger);">Remove</button>' +
           '</div>' +
         '</div>';
@@ -1420,17 +1436,18 @@ async function loadCategories() {
       });
       html += '</div>';
     }
-    view.innerHTML = html;
-  } catch (err) {
-    view.innerHTML = '<p class="text-sm" style="color: var(--danger);">Failed to load categories.</p>';
-  
+
     // Rules section
     html += '<div class="mt-6"><div class="flex items-center justify-between mb-3">' +
       '<h3 class="text-sm font-medium" style="color:var(--text-primary);">Categorization Rules</h3>' +
       '<button onclick="showAddRuleModal()" class="btn-primary text-xs px-3 py-1.5 rounded-lg">+ Add Rule</button></div>' +
       '<div id="rulesList">Loading...</div></div>';
+
     view.innerHTML = html;
-    loadRules();}
+    loadRules();
+  } catch (err) {
+    view.innerHTML = '<p class="text-sm" style="color: var(--danger);">Failed to load categories.</p>';
+  }
 }
 
 function showAddCategoryModal() {
@@ -1513,9 +1530,10 @@ function showAddRecurringModal() {
   var existing = document.getElementById("addRecurringModal");
   if (existing) existing.remove();
   // Load accounts for dropdown
+  var accOpts = "";
   apiFetch("/api/accounts").then(function(res) { return res.json(); }).then(function(data) {
     var accounts = data.accounts || [];
-    var accOpts = accounts.map(function(a) { return '<option value="' + a.id + '">' + escHtml(a.name) + '</option>'; }).join("");
+    accOpts = accounts.map(function(a) { return '<option value="' + a.id + '">' + escHtml(a.name) + '</option>'; }).join("");
     return apiFetch("/api/categories");
   }).then(function(res) { return res.json(); }).then(function(data) {
     var cats = data.categories || [];
@@ -1647,7 +1665,10 @@ async function submitAddBudget() {
   var amount = parseFloat(document.getElementById("budgetAmount").value);
   if (!amount || amount <= 0) { showToast("Enter a valid amount", "error"); return; }
   document.getElementById("addBudgetModal").remove();
-  var res = await apiFetch("/api/budgets?category_id=" + categoryId + "&amount=" + amount, { method: "POST" });
+  // The list is shown by local month; the server would default to UTC.
+  var now = new Date();
+  var res = await apiFetch("/api/budgets?category_id=" + categoryId + "&amount=" + amount +
+    "&year=" + now.getFullYear() + "&month=" + (now.getMonth() + 1), { method: "POST" });
   if (res.ok) { showToast("Budget set", "success"); loadBudgets(); }
   else showToast("Failed to set budget", "error");
 }
