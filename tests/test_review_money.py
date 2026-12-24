@@ -1,7 +1,10 @@
 """Regression tests: CSV import, bookkeeping endpoints and exports."""
 
+import contextlib
 import csv
 import io
+import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -200,6 +203,30 @@ def test_upgrade_negates_old_recurring_expenses(client):
 
     client.portal.call(scenario)
     assert _balances(client)[1] == -50
+
+
+def test_upgrade_backs_up_first_and_applies_once(client):
+    def backups():
+        db_path = Path(db.DB_PATH)
+        return list(db_path.parent.glob(db_path.name + ".pre-upgrade-*.bak"))
+
+    async def scenario():
+        await db.insert_transaction(None, 1, None, "2026-01-01", "old", 50, "expense")
+        async with db._conn() as conn:
+            await conn.execute("PRAGMA user_version = 0")
+        await db.init_db()
+        await db.init_db()
+
+    client.portal.call(scenario)
+    assert _balances(client)[1] == -50
+    [backup] = backups()
+    with contextlib.closing(sqlite3.connect(backup)) as conn:
+        assert conn.execute("SELECT amount FROM transactions").fetchall() == [(50,)]
+
+
+def test_csv_byte_order_mark_does_not_lose_the_first_row(client):
+    res = _import(client, "\ufeff2026-01-02,Coffee,-4\n").json()
+    assert (res["imported"], res["skipped"]) == (1, 0)
 
 
 @pytest.mark.parametrize("url", ["/api/export/csv", "/api/tax/export?year=2026"])

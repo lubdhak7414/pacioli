@@ -202,6 +202,7 @@ async def _migrate(db):
     version = (await (await db.execute("PRAGMA user_version")).fetchone())[0]
     if version >= 1:
         return
+    await _backup_before_upgrade(db)
     # Older releases kept snapshots after an undo. The undone snapshot, and any
     # taken between it and the undo, would now look like applied changes.
     await db.execute("""
@@ -219,6 +220,21 @@ async def _migrate(db):
         "UPDATE transactions SET amount = -amount WHERE type = 'expense' AND amount > 0"
     )
     await db.execute("PRAGMA user_version = 1")
+
+
+async def _backup_before_upgrade(db):
+    """Copy the database aside if the upgrade is about to change anything in it."""
+    cursor = await db.execute(
+        """SELECT EXISTS(SELECT 1 FROM transactions WHERE type = 'expense' AND amount > 0)
+               OR EXISTS(SELECT 1 FROM audit_log WHERE action_index = -1)"""
+    )
+    if not (await cursor.fetchone())[0]:
+        return
+    # A new name each time: an earlier backup is never overwritten.
+    path = f"{DB_PATH}.pre-upgrade-{datetime.now():%Y%m%d_%H%M%S_%f}.bak"
+    async with aiosqlite.connect(path) as target:
+        await db.backup(target)
+    logger.info("Database backed up before upgrade: %s", path)
 
 
 async def insert_chat_message(role: str, content: str,

@@ -1436,6 +1436,8 @@ async def _csv_form(request: Request):
     """Read the form here: FastAPI's own parsing caps each field at 1 MB."""
     form = await request.form(max_part_size=_MAX_CSV_BYTES)
     text = form.get("csv_text")
+    if isinstance(text, str):
+        text = text.removeprefix("\ufeff")  # Excel's byte order mark
     if not isinstance(text, str) or not text:
         raise HTTPException(422, "csv_text is required")
     delimiter = form.get("delimiter") or ","
