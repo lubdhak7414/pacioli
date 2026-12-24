@@ -5,6 +5,5 @@
 __pycache__/
 .pytest_cache/
 # Keep live data out of the image, but ship the starter ledger.
-data/*
-!data/ledger.template.xlsx
+data/
 .mimocode/

@@ -49,7 +49,9 @@ class _RequestIdFilter(logging.Filter):
         record.request_id = _request_id.get("-")
         return True
 
-logging.getLogger().addFilter(_RequestIdFilter())
+# On the handlers: a logger's own filters skip records from child loggers.
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(_RequestIdFilter())
 
 # Serialises ledger writes with their snapshot bookkeeping (approve / restore).
 _ledger_write_lock = asyncio.Lock()
@@ -78,17 +80,18 @@ def sanitize_input(text: str) -> str:
 
 def fiscal_warnings(actions) -> list[str]:
     """Flag insert_row transactions dated outside the configured fiscal year (item 1.3)."""
+    fiscal_year = config.FISCAL_YEAR or datetime.now().year
     seen: set[str] = set()
     warnings: list[str] = []
     for a in actions:
         if a.operation == OperationType.INSERT_ROW and a.values:
             date_val = a.values[0]
             if isinstance(date_val, str) and date_val[:4].isdigit():
-                if int(date_val[:4]) != config.FISCAL_YEAR and date_val not in seen:
+                if int(date_val[:4]) != fiscal_year and date_val not in seen:
                     seen.add(date_val)
                     warnings.append(
                         f"Transaction dated {date_val} is outside fiscal year "
-                        f"{config.FISCAL_YEAR}."
+                        f"{fiscal_year}."
                     )
     return warnings
 
