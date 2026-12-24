@@ -1,20 +1,24 @@
 """Pacioli — FastAPI backend with human-in-the-loop approval."""
 
+import ast
 import asyncio
 import contextvars
+import ipaddress
 import logging
 import json
+import math
 import re
 import shutil
 import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date as Date, datetime
 from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
 
 import aiosqlite
-from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, FileResponse
 from pydantic import BaseModel, field_validator
 from slowapi import Limiter
@@ -45,10 +49,19 @@ class _RequestIdFilter(logging.Filter):
         record.request_id = _request_id.get("-")
         return True
 
-logging.getLogger().addFilter(_RequestIdFilter())
+# On the handlers: a logger's own filters skip records from child loggers.
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(_RequestIdFilter())
+
+# Serialises ledger writes with their snapshot bookkeeping (approve / restore).
+_ledger_write_lock = asyncio.Lock()
 
 # ── Rate limiting ──────────────────────────────────────────────────
 limiter = Limiter(key_func=get_remote_address)
+
+AccountType = Literal["checking", "savings", "credit", "cash", "investment"]
+Frequency = Literal["weekly", "biweekly", "monthly", "quarterly", "yearly"]
+TaxTag = Literal["deductible", "non-deductible", "business", "personal", "capital_gains"]
 
 # ── Input sanitisation ────────────────────────────────────────────
 _ROLE_TAGS = re.compile(r"\[(SYSTEM|ASSISTANT|INST|USER)\]", re.IGNORECASE)
@@ -67,17 +80,18 @@ def sanitize_input(text: str) -> str:
 
 def fiscal_warnings(actions) -> list[str]:
     """Flag insert_row transactions dated outside the configured fiscal year (item 1.3)."""
+    fiscal_year = config.FISCAL_YEAR or datetime.now().year
     seen: set[str] = set()
     warnings: list[str] = []
     for a in actions:
         if a.operation == OperationType.INSERT_ROW and a.values:
             date_val = a.values[0]
             if isinstance(date_val, str) and date_val[:4].isdigit():
-                if int(date_val[:4]) != config.FISCAL_YEAR and date_val not in seen:
+                if int(date_val[:4]) != fiscal_year and date_val not in seen:
                     seen.add(date_val)
                     warnings.append(
                         f"Transaction dated {date_val} is outside fiscal year "
-                        f"{config.FISCAL_YEAR}."
+                        f"{fiscal_year}."
                     )
     return warnings
 
@@ -100,12 +114,12 @@ def _trim_for_context(history: list[dict], max_chars: int = 600) -> list[dict]:
 def _render_ai_report(report: dict) -> str:
     """Fallback renderer when the report type can't be computed locally."""
     text = f"**{report.get('title', 'Report')}**\n\n"
-    for section in report.get("sections", []):
+    for section in report.get("sections") or []:
         text += f"### {section.get('heading', '')}\n"
-        for line in section.get("lines", []):
+        for line in section.get("lines") or []:
             acct = line.get("account", "")
             num = line.get("account_number", "")
-            amt = line.get("amount", 0)
+            amt = float(str(line.get("amount") or 0).replace(",", "").replace("$", ""))
             text += f"  - {acct} ({num}): ${amt:,.2f}\n"
         text += "\n"
     text += "\n_Note: figures could not be recomputed from the ledger; shown as estimated by the AI._"
@@ -162,13 +176,45 @@ async def rate_limit_handler(request: Request, exc: RateLimitExceeded):
         content={"detail": "Too many requests. Please slow down."},
     )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# No CORS headers: the UI is served from this origin, and allowing others would
+# let any website read the books of a local, password-less install.
+
+@app.middleware("http")
+async def block_cross_site_writes(request: Request, call_next):
+    """Browsers send simple POSTs cross-site without a preflight, so withholding
+    CORS alone would not stop another page from approving a proposal."""
+    site = request.headers.get("sec-fetch-site")
+    origin = request.headers.get("origin")
+    if site is None and origin is not None:
+        # Browsers omit Sec-Fetch-Site on plain http outside localhost (LAN use).
+        if urlsplit(origin).netloc != request.headers.get("host"):
+            site = "cross-site"
+    if request.method not in ("GET", "HEAD", "OPTIONS") and site in ("cross-site", "same-site"):
+        return JSONResponse(status_code=403, content={"detail": "Cross-site request blocked."})
+    return await call_next(request)
+
+
+def _trusted_host(host: str) -> bool:
+    """A rebound DNS name is same-origin to the browser, so check the Host."""
+    try:
+        name = urlsplit("//" + host).hostname or ""
+        if name == "localhost" or name.endswith(".localhost") or name in config.ALLOWED_HOSTS:
+            return True
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
+
+@app.middleware("http")
+async def block_unknown_hosts(request: Request, call_next):
+    host = request.headers.get("host")
+    if not config.APP_PASSWORD and host and not _trusted_host(host):
+        return JSONResponse(status_code=403, content={
+            "detail": "Unknown host name. Add it to ALLOWED_HOSTS or set APP_PASSWORD."
+        })
+    return await call_next(request)
+
 
 from fastapi.staticfiles import StaticFiles
 app.mount("/static", StaticFiles(directory="static"), name="static")
@@ -214,6 +260,7 @@ class ProposalDetail(BaseModel):
     created_at: str
     validation_notes: list[str] = []
     highlight_cells: dict[str, list[str]] = {}
+    undone: bool = False
 
 
 class ApprovalResponse(BaseModel):
@@ -327,7 +374,12 @@ async def chat(request: Request, chat_req: ChatRequest,
                 report_text = report_engine.render_markdown(computed)
             else:
                 # Unknown report type — fall back to the AI's structure.
-                report_text = _render_ai_report(report)
+                try:
+                    report_text = _render_ai_report(report)
+                except (AttributeError, TypeError, ValueError) as e:
+                    logger.error("Unreadable AI report: %s", e)
+                    report_text = ("The AI response was not in the expected format. "
+                                   "Please try rephrasing.")
 
             await db.insert_chat_message("assistant", report_text)
             return ChatResponse(assistant_message=report_text)
@@ -348,6 +400,9 @@ async def chat(request: Request, chat_req: ChatRequest,
 
         try:
             validated = Proposal(**proposal_data)
+            actions = [a.model_dump() for a in validated.actions]
+            # Dry run, so the model can fix what approval would refuse.
+            ledger_engine.validate_actions(actions)
             last_error = None
             break
         except Exception as e:
@@ -376,10 +431,11 @@ async def chat(request: Request, chat_req: ChatRequest,
     warnings = fiscal_warnings(validated.actions)
 
     # ── Store proposal ────────────────────────────────────────────
+    ledger_engine.record_expected(actions)
     proposal_id = await db.create_proposal(
         user_message=clean_msg,
         ai_reasoning=validated.justification,
-        actions=[a.model_dump() for a in validated.actions],
+        actions=actions,
         validation_notes=warnings,
     )
 
@@ -416,6 +472,21 @@ async def list_proposals(limit: int = 10, offset: int = 0,
     return {"proposals": proposals, "total": total}
 
 
+def _describe_new_value(act: dict) -> str:
+    """Human-readable form of exactly what approving an action will write."""
+    def row(values):
+        return " | ".join("" if v is None else str(v) for v in values)
+
+    if act["operation"] == "insert_row":
+        return row(act.get("values") or [])
+    if act["operation"] == "write_range":
+        return "; ".join(row(r) for r in act.get("values_2d") or [])
+    if act["operation"] == "write_formula":
+        return act.get("formula") or ""
+    value = act.get("new_value")
+    return "" if value is None else str(value)
+
+
 @app.get("/api/proposals/{proposal_id}", response_model=ProposalDetail,
          summary="Fetch a proposal for preview")
 async def get_proposal(proposal_id: int,
@@ -424,10 +495,14 @@ async def get_proposal(proposal_id: int,
     if not proposal:
         raise HTTPException(404, "Proposal not found")
 
+    audit = await db.get_audit_entries(proposal_id)
     preview_actions = []
-    for act in proposal["actions"]:
-        old_val = None
-        if act.get("cell_ref") and act["operation"] in ("write_cell", "write_formula"):
+    for idx, act in enumerate(proposal["actions"]):
+        old_val = act.get("old_value")
+        if proposal["status"] == "executed" and idx in audit:
+            # The live cell already holds the new value.
+            old_val = audit[idx]["old_value"]
+        elif act.get("cell_ref") and act["operation"] in ("write_cell", "write_formula"):
             wb = ledger_engine.get_workbook(data_only=True)
             try:
                 if act["sheet"] in wb.sheetnames:
@@ -438,8 +513,8 @@ async def get_proposal(proposal_id: int,
                 wb.close()
         preview_actions.append({
             **act,
-            "old_value_display": act.get("old_value", old_val),
-            "new_value_display": act.get("new_value", act.get("formula", "")),
+            "old_value_display": old_val,
+            "new_value_display": _describe_new_value(act),
         })
 
     # Build highlight map: sheet → list of cell refs that will change
@@ -459,7 +534,18 @@ async def get_proposal(proposal_id: int,
         created_at=proposal["created_at"],
         validation_notes=_parse_notes(proposal.get("validation_notes")),
         highlight_cells=highlight_cells,
+        undone=-1 in audit,
     )
+
+
+def _audit_value(act: dict):
+    for key in ("new_value", "formula", "values", "values_2d"):
+        value = act.get(key)
+        if value is not None:
+            if isinstance(value, list):
+                return json.dumps(value, ensure_ascii=False)
+            return value
+    return None
 
 
 @app.post("/api/proposals/{proposal_id}/approve", response_model=ApprovalResponse,
@@ -477,27 +563,30 @@ async def approve_proposal(proposal_id: int,
             409, f"Proposal is already '{proposal['status']}', not 'pending'."
         )
 
-    try:
-        # The snapshot is captured inside the lock by execute_actions, so it is a
-        # consistent pre-execution state for undo.
-        snapshot, change_log = ledger_engine.execute_actions(proposal["actions"])
-    except ledger_engine.LockTimeout:
-        # Nothing was written (the atomic save never ran); let the user retry.
-        await db.reset_proposal_pending(proposal_id)
-        raise HTTPException(
-            409, "The ledger is busy right now. Please try again in a moment."
-        )
-    except Exception as e:
-        logger.error("Execution failed for proposal %d: %s", proposal_id, e)
-        await db.update_proposal_status(proposal_id, "failed", str(e))
-        await db.insert_chat_message(
-            "assistant",
-            f"Proposal #{proposal_id} execution failed: {e}",
-            proposal_id=proposal_id,
-        )
-        return ApprovalResponse(success=False, message=f"Execution failed: {e}")
+    async with _ledger_write_lock:
+        try:
+            # The snapshot is captured inside the lock by execute_actions, so it is a
+            # consistent pre-execution state for undo.
+            old_values: list = []
+            snapshot, change_log = ledger_engine.execute_actions(
+                proposal["actions"], old_values)
+        except ledger_engine.LockTimeout:
+            # Nothing was written (the atomic save never ran); let the user retry.
+            await db.reset_proposal_pending(proposal_id)
+            raise HTTPException(
+                409, "The ledger is busy right now. Please try again in a moment."
+            )
+        except Exception as e:
+            logger.error("Execution failed for proposal %d: %s", proposal_id, e)
+            await db.update_proposal_status(proposal_id, "failed", str(e))
+            await db.insert_chat_message(
+                "assistant",
+                f"Proposal #{proposal_id} execution failed: {e}",
+                proposal_id=proposal_id,
+            )
+            return ApprovalResponse(success=False, message=f"Execution failed: {e}")
 
-    await db.save_snapshot(proposal_id, snapshot)
+        await db.save_snapshot(proposal_id, snapshot)
     # Persist an audit trail of what was executed (item 2.9)
     for idx, act in enumerate(proposal["actions"]):
         await db.insert_audit_log(
@@ -505,9 +594,9 @@ async def approve_proposal(proposal_id: int,
             action_index=idx,
             sheet=act.get("sheet", ""),
             cell_ref=act.get("cell_ref"),
-            old_value=act.get("old_value"),
-            new_value=act.get("new_value") or act.get("formula")
-            or act.get("values"),
+            old_value=(json.dumps(old_values[idx], ensure_ascii=False, default=str)
+                       if isinstance(old_values[idx], list) else old_values[idx]),
+            new_value=_audit_value(act),
         )
     await db.insert_chat_message(
         "assistant",
@@ -529,10 +618,10 @@ async def reject_proposal(proposal_id: int,
     proposal = await db.get_proposal(proposal_id)
     if not proposal:
         raise HTTPException(404, "Proposal not found")
-    if proposal["status"] != "pending":
-        raise HTTPException(409, f"Proposal is '{proposal['status']}', not 'pending'.")
-
-    await db.update_proposal_status(proposal_id, "rejected")
+    # Atomic: a concurrent approval must not be relabelled as rejected.
+    if not await db.reject_proposal_atomic(proposal_id):
+        current = await db.get_proposal(proposal_id)
+        raise HTTPException(409, f"Proposal is '{current['status']}', not 'pending'.")
     await db.insert_chat_message(
         "assistant",
         f"Proposal #{proposal_id} rejected. No edits were made to the ledger.",
@@ -550,15 +639,25 @@ async def restore_proposal(proposal_id: int,
     if not proposal:
         raise HTTPException(404, "Proposal not found")
 
-    snapshot = await db.get_snapshot(proposal_id)
-    if snapshot is None:
-        raise HTTPException(404, "No snapshot available for this proposal.")
+    async with _ledger_write_lock:
+        snapshot = await db.get_snapshot(proposal_id)
+        if snapshot is None:
+            raise HTTPException(404, "No snapshot available for this proposal.")
 
-    try:
-        ledger_engine.restore_snapshot(snapshot)
-    except Exception as e:
-        logger.error("Restore failed for proposal %d: %s", proposal_id, e)
-        raise HTTPException(500, f"Restore failed: {e}")
+        # A snapshot is the whole workbook, so restoring an older one would also
+        # silently erase every change approved after it.
+        newer = await db.get_newer_snapshot_proposal(proposal_id)
+        if newer is not None:
+            raise HTTPException(
+                409, f"Undo proposal #{newer} first: it was applied after this one."
+            )
+
+        try:
+            ledger_engine.restore_snapshot(snapshot)
+        except Exception as e:
+            logger.error("Restore failed for proposal %d: %s", proposal_id, e)
+            raise HTTPException(500, f"Restore failed: {e}")
+        await db.delete_snapshot(proposal_id)
 
     await db.insert_audit_log(
         proposal_id=proposal_id, action_index=-1, sheet="*",
@@ -635,8 +734,13 @@ def _parse_transaction_row(new_value: str) -> dict:
     GeneralLedger columns: Date, Ref, Description, Account, AccountName, Debit, Credit, Balance
     """
     try:
-        vals = json.loads(new_value.replace("'", '"'))
-        if not isinstance(vals, list):
+        try:
+            vals = json.loads(new_value)
+        except json.JSONDecodeError:
+            # Rows written by earlier versions hold a Python repr of the list.
+            vals = ast.literal_eval(new_value)
+        # A write_range block is a list of rows, not one transaction.
+        if not isinstance(vals, list) or any(isinstance(v, list) for v in vals):
             return {}
         return {
             "date": str(vals[0]) if len(vals) > 0 else "",
@@ -647,7 +751,7 @@ def _parse_transaction_row(new_value: str) -> dict:
             "debit": vals[5] if len(vals) > 5 else 0,
             "credit": vals[6] if len(vals) > 6 else 0,
         }
-    except (json.JSONDecodeError, TypeError, IndexError):
+    except (ValueError, SyntaxError, TypeError, IndexError):
         return {}
 
 
@@ -661,6 +765,8 @@ async def get_transactions(limit: int = 50, search: str = "",
             FROM audit_log a
             LEFT JOIN proposals p ON a.proposal_id = p.id
             WHERE a.action_index >= 0
+              AND a.proposal_id NOT IN
+                  (SELECT proposal_id FROM audit_log WHERE action_index = -1)
         """
         params = []
         if search:
@@ -682,6 +788,19 @@ async def get_transactions(limit: int = 50, search: str = "",
         d["description"] = parsed.get("description", "") or d.get("user_message", "")
         transactions.append(d)
     return {"transactions": transactions}
+
+
+def _safe_cells(row: list) -> list:
+    """Stop spreadsheets running exported text as a formula."""
+    def safe(value):
+        if not isinstance(value, str) or not value.startswith(("=", "+", "-", "@", "\t", "\r")):
+            return value
+        try:
+            float(value)
+            return value
+        except ValueError:
+            return "'" + value
+    return [safe(v) for v in row]
 
 
 @app.get("/api/reports/{report_type}/csv", summary="Download report as CSV")
@@ -724,7 +843,7 @@ async def download_report_csv(report_type: str,
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(headers)
-    writer.writerows(data)
+    writer.writerows(_safe_cells(row) for row in data)
     output.seek(0)
     return StreamingResponse(
         iter([output.getvalue()]),
@@ -755,18 +874,18 @@ async def download_report_xlsx(report_type: str,
         ws.title = "Trial Balance"
         ws.append(["Account", "Name", "Debit", "Credit"])
         for r in report.get("rows", []):
-            ws.append([r["account"], r["name"], r["debit"], r["credit"]])
+            ws.append(_safe_cells([r["account"], r["name"], r["debit"], r["credit"]]))
         ws.append(["", "TOTAL", report["total_debit"], report["total_credit"]])
     elif internal_type == "income_statement":
         report = report_engine.income_statement()
         ws.title = "Income Statement"
         ws.append(["Account", "Name", "Amount"])
         for r in report.get("revenue", []):
-            ws.append([r["account"], r["name"], r["amount"]])
+            ws.append(_safe_cells([r["account"], r["name"], r["amount"]]))
         ws.append(["", "Total Revenue", report["total_revenue"]])
         ws.append([])
         for r in report.get("expenses", []):
-            ws.append([r["account"], r["name"], r["amount"]])
+            ws.append(_safe_cells([r["account"], r["name"], r["amount"]]))
         ws.append(["", "Total Expenses", report["total_expenses"]])
         ws.append(["", "Net Income", report["net_income"]])
     elif internal_type == "balance_sheet":
@@ -775,17 +894,17 @@ async def download_report_xlsx(report_type: str,
         ws.append(["Account", "Name", "Amount"])
         ws.append(["--- Assets ---", "", ""])
         for r in report.get("assets", []):
-            ws.append([r["account"], r["name"], r["amount"]])
+            ws.append(_safe_cells([r["account"], r["name"], r["amount"]]))
         ws.append(["", "Total Assets", report["total_assets"]])
         ws.append([])
         ws.append(["--- Liabilities ---", "", ""])
         for r in report.get("liabilities", []):
-            ws.append([r["account"], r["name"], r["amount"]])
+            ws.append(_safe_cells([r["account"], r["name"], r["amount"]]))
         ws.append(["", "Total Liabilities", report["total_liabilities"]])
         ws.append([])
         ws.append(["--- Equity ---", "", ""])
         for r in report.get("equity", []):
-            ws.append([r["account"], r["name"], r["amount"]])
+            ws.append(_safe_cells([r["account"], r["name"], r["amount"]]))
         ws.append(["", "Net Income", report["net_income"]])
         ws.append(["", "Total Equity", report["total_equity"]])
         ws.append(["", "Total L+E", report["total_liabilities"] + report["total_equity"]])
@@ -815,6 +934,8 @@ async def download_transactions_csv(_auth: None = Depends(require_auth)):
             FROM audit_log a
             LEFT JOIN proposals p ON a.proposal_id = p.id
             WHERE a.action_index >= 0
+              AND a.proposal_id NOT IN
+                  (SELECT proposal_id FROM audit_log WHERE action_index = -1)
             ORDER BY a.id DESC
         """)
         rows = await cursor.fetchall()
@@ -824,14 +945,14 @@ async def download_transactions_csv(_auth: None = Depends(require_auth)):
     writer.writerow(["Date", "Description", "Account", "Debit", "Credit", "Proposal"])
     for r in rows:
         parsed = _parse_transaction_row(r["new_value"] or "")
-        writer.writerow([
+        writer.writerow(_safe_cells([
             parsed.get("date", ""),
             parsed.get("description", "") or r["user_message"],
             parsed.get("account_name", "") or parsed.get("account", ""),
             parsed.get("debit", 0),
             parsed.get("credit", 0),
             r["proposal_id"],
-        ])
+        ]))
     output.seek(0)
     return StreamingResponse(
         iter([output.getvalue()]),
@@ -841,6 +962,13 @@ async def download_transactions_csv(_auth: None = Depends(require_auth)):
 
 
 # ── Personal Bookkeeping Endpoints ────────────────────────────
+
+async def _require_accounts(*account_ids: int):
+    """SQLite foreign keys are off: stop money going to a missing account."""
+    active = {a["id"] for a in await db.get_accounts()}
+    if not set(account_ids) <= active:
+        raise HTTPException(404, "Account not found")
+
 
 @app.get("/api/accounts", summary="List all accounts")
 async def list_accounts(_auth: None = Depends(require_auth)):
@@ -852,15 +980,28 @@ async def list_accounts(_auth: None = Depends(require_auth)):
 
 
 @app.post("/api/accounts", summary="Create an account")
-async def create_account_endpoint(name: str, acc_type: str, currency: str = "USD",
+async def create_account_endpoint(name: str, acc_type: AccountType, currency: str = "USD",
                                    _auth: None = Depends(require_auth)):
-    acc_id = await db.create_account(name, acc_type, currency)
+    existing = await db.get_account_by_name(name)
+    if existing and existing["is_active"]:
+        raise HTTPException(409, f"An account named '{name}' already exists")
+    if existing:
+        # Removal only hides an account, so adding the name again restores it.
+        acc_id = existing["id"]
+        await db.restore_account(acc_id, acc_type, currency)
+    else:
+        acc_id = await db.create_account(name, acc_type, currency)
     return {"id": acc_id, "name": name, "type": acc_type}
 
 
 @app.put("/api/accounts/{account_id}", summary="Update an account")
-async def update_account_endpoint(account_id: int, name: str = None, acc_type: str = None,
+async def update_account_endpoint(account_id: int, name: str = None,
+                                   acc_type: AccountType = None,
                                    _auth: None = Depends(require_auth)):
+    existing = await db.get_account_by_name(name) if name is not None else None
+    if existing and existing["id"] != account_id:
+        removed = "" if existing["is_active"] else " (removed)"
+        raise HTTPException(409, f"An account{removed} is already named '{name}'")
     await db.update_account(account_id, name, acc_type)
     return {"success": True}
 
@@ -880,6 +1021,10 @@ async def list_categories(_auth: None = Depends(require_auth)):
 @app.post("/api/categories", summary="Create a category")
 async def create_category_endpoint(name: str, parent_id: int = None, icon: str = "",
                                     _auth: None = Depends(require_auth)):
+    # UNIQUE(name, parent_id) does not apply when parent_id is NULL.
+    if any(c["name"] == name and c["parent_id"] == parent_id
+           for c in await db.get_categories()):
+        raise HTTPException(409, f"Category '{name}' already exists")
     cat_id = await db.create_category(name, parent_id, icon)
     return {"id": cat_id, "name": name}
 
@@ -887,6 +1032,11 @@ async def create_category_endpoint(name: str, parent_id: int = None, icon: str =
 @app.put("/api/categories/{category_id}", summary="Update a category")
 async def update_category_endpoint(category_id: int, name: str = None, icon: str = None,
                                     _auth: None = Depends(require_auth)):
+    categories = await db.get_categories()
+    current = next((c for c in categories if c["id"] == category_id), None)
+    if current and any(c["name"] == name and c["parent_id"] == current["parent_id"]
+                       and c["id"] != category_id for c in categories):
+        raise HTTPException(409, f"Category '{name}' already exists")
     await db.update_category(category_id, name, icon)
     return {"success": True}
 
@@ -902,13 +1052,13 @@ async def list_transactions(limit: int = 50, offset: int = 0,
 @app.post("/api/transactions/{tx_id}/categorize", summary="Assign category to transaction")
 async def categorize_transaction(tx_id: int, category_id: int,
                                   _auth: None = Depends(require_auth)):
+    tx = await db.get_transaction(tx_id)
+    if not tx:
+        raise HTTPException(404, "Transaction not found")
     await db.update_transaction_category(tx_id, category_id)
     # Learn from this categorization
-    txs = await db.get_transactions(limit=1)
-    for tx in txs:
-        if tx["id"] == tx_id and tx.get("description"):
-            await db.learn_rule(tx["description"], category_id)
-            break
+    if tx.get("description"):
+        await db.learn_rule(tx["description"], category_id)
     return {"success": True}
 
 
@@ -957,20 +1107,28 @@ async def list_recurring(_auth: None = Depends(require_auth)):
 
 
 @app.post("/api/recurring", summary="Create recurring transaction")
-async def create_recurring_endpoint(account_id: int, category_id: int, description: str,
-                                     amount: float, tx_type: str, frequency: str,
-                                     next_date: str,
+async def create_recurring_endpoint(account_id: int, description: str,
+                                     tx_type: Literal["income", "expense"],
+                                     frequency: Frequency, next_date: Date,
+                                     category_id: int = None,
+                                     amount: float = Query(..., allow_inf_nan=False),
                                      _auth: None = Depends(require_auth)):
-    rid = await db.create_recurring(account_id, category_id, description, amount, tx_type, frequency, next_date)
+    await _require_accounts(account_id)
+    rid = await db.create_recurring(account_id, category_id, description, amount, tx_type,
+                                    frequency, next_date.isoformat())
     return {"id": rid}
 
 
 @app.put("/api/recurring/{recurring_id}", summary="Update recurring transaction")
 async def update_recurring_endpoint(recurring_id: int, description: str = None,
-                                     amount: float = None, frequency: str = None,
-                                     next_date: str = None, is_active: int = None,
+                                     amount: float = Query(None, allow_inf_nan=False),
+                                     frequency: Frequency = None,
+                                     next_date: Date = None, is_active: int = None,
                                      category_id: int = None, account_id: int = None,
                                      _auth: None = Depends(require_auth)):
+    if account_id is not None:
+        await _require_accounts(account_id)
+    next_date = next_date.isoformat() if next_date else None
     kwargs = {k: v for k, v in {"description": description, "amount": amount,
               "frequency": frequency, "next_date": next_date, "is_active": is_active,
               "category_id": category_id, "account_id": account_id}.items() if v is not None}
@@ -994,13 +1152,24 @@ async def execute_recurring_endpoint(recurring_id: int, _auth: None = Depends(re
             break
     if not item:
         raise HTTPException(404, "Recurring transaction not found")
+    if not item["is_active"]:
+        raise HTTPException(409, "This recurring transaction is paused")
+    await _require_accounts(item["account_id"])
     today = datetime.utcnow().strftime("%Y-%m-%d")
+    # Balances are a plain SUM(amount), so money going out must be negative.
+    amount = abs(item["amount"])
+    if item["type"] == "expense":
+        amount = -amount
     await db.insert_transaction(
         proposal_id=None, account_id=item["account_id"], category_id=item["category_id"],
-        date=today, description=item["description"], amount=item["amount"],
+        date=today, description=item["description"], amount=amount,
         tx_type=item["type"],
     )
-    await db.advance_recurring(recurring_id, item["frequency"], today)
+    try:
+        due = Date.fromisoformat(item["next_date"]).isoformat()
+    except ValueError:
+        due = today  # saved before dates were validated
+    await db.advance_recurring(recurring_id, item["frequency"], due, after=today)
     return {"success": True, "message": f"Executed: {item['description']}"}
 
 
@@ -1017,7 +1186,8 @@ async def list_budgets(year: int = None, month: int = None,
 
 
 @app.post("/api/budgets", summary="Set budget for a category")
-async def set_budget_endpoint(category_id: int, amount: float,
+async def set_budget_endpoint(category_id: int,
+                               amount: float = Query(..., allow_inf_nan=False),
                                year: int = None, month: int = None,
                                _auth: None = Depends(require_auth)):
     if not year or not month:
@@ -1037,7 +1207,8 @@ async def delete_budget_endpoint(budget_id: int, _auth: None = Depends(require_a
 
 @app.post("/api/transfers", summary="Create a transfer between accounts")
 async def create_transfer_endpoint(from_account_id: int, to_account_id: int,
-                                    amount: float, description: str,
+                                    description: str,
+                                    amount: float = Query(..., allow_inf_nan=False),
                                     date: str = None,
                                     _auth: None = Depends(require_auth)):
     if from_account_id == to_account_id:
@@ -1046,6 +1217,7 @@ async def create_transfer_endpoint(from_account_id: int, to_account_id: int,
         raise HTTPException(400, "Amount must be positive")
     if not date:
         date = datetime.utcnow().strftime("%Y-%m-%d")
+    await _require_accounts(from_account_id, to_account_id)
     pair_id = await db.create_transfer(from_account_id, to_account_id, amount, description, date)
     return {"transfer_pair_id": pair_id, "success": True}
 
@@ -1058,17 +1230,17 @@ async def export_transactions_csv(_auth: None = Depends(require_auth)):
     import io
     from fastapi.responses import StreamingResponse
 
-    txs = await db.get_transactions(limit=10000)
+    txs = await db.get_transactions(limit=-1)  # SQLite: no limit
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(["Date", "Description", "Account", "Category", "Amount", "Type", "Reference"])
     for tx in txs:
-        writer.writerow([
+        writer.writerow(_safe_cells([
             tx.get("date", ""), tx.get("description", ""),
             tx.get("account_name", ""), tx.get("category_name", ""),
             tx.get("amount", 0), tx.get("type", ""),
             tx.get("reference", ""),
-        ])
+        ]))
     output.seek(0)
     return StreamingResponse(
         iter([output.getvalue()]),
@@ -1084,7 +1256,7 @@ async def export_data_json(_auth: None = Depends(require_auth)):
     for a in accounts:
         a["balance"] = await db.get_account_balance(a["id"])
     categories = await db.get_categories()
-    transactions = await db.get_transactions(limit=10000)
+    transactions = await db.get_transactions(limit=-1)
     rules = await db.get_rules()
     recurring = await db.get_recurring()
     return JSONResponse({
@@ -1093,7 +1265,11 @@ async def export_data_json(_auth: None = Depends(require_auth)):
         "transactions": transactions,
         "rules": rules,
         "recurring": recurring,
-    })
+        "budgets": await db.get_all_rows("budgets"),
+        "tax_tags": await db.get_all_rows("tax_tags"),
+        "reminders": await db.get_all_rows("reminders"),
+        "csv_profiles": await db.get_all_rows("csv_profiles"),
+    }, headers={"Content-Disposition": "attachment; filename=pacioli-export.json"})
 
 
 @app.get("/api/backups", summary="List available backups")
@@ -1112,7 +1288,8 @@ async def list_reminders(_auth: None = Depends(require_auth)):
 
 
 @app.post("/api/reminders", summary="Create a reminder")
-async def create_reminder_endpoint(title: str, due_date: str, amount: float = None,
+async def create_reminder_endpoint(title: str, due_date: str,
+                                    amount: float = Query(None, allow_inf_nan=False),
                                     recurring_id: int = None, notify_days: int = 3,
                                     _auth: None = Depends(require_auth)):
     rid = await db.create_reminder(title, due_date, amount, recurring_id, notify_days)
@@ -1157,7 +1334,7 @@ async def tax_transactions(year: int = None, tag: str = None,
 
 
 @app.post("/api/tax/tag", summary="Tag a transaction for tax purposes")
-async def tag_transaction_endpoint(transaction_id: int, tag: str, notes: str = "",
+async def tag_transaction_endpoint(transaction_id: int, tag: TaxTag, notes: str = "",
                                     _auth: None = Depends(require_auth)):
     await db.tag_transaction(transaction_id, tag, notes)
     return {"success": True}
@@ -1191,12 +1368,12 @@ async def tax_export_csv(year: int = None, _auth: None = Depends(require_auth)):
     writer = csv.writer(output)
     writer.writerow(["Date", "Description", "Account", "Category", "Amount", "Type", "Tax Tag", "Notes"])
     for tx in txs:
-        writer.writerow([
+        writer.writerow(_safe_cells([
             tx.get("date", ""), tx.get("description", ""),
             tx.get("account_name", ""), tx.get("category_name", ""),
             tx.get("amount", 0), tx.get("type", ""),
-            tx.get("tag", "untagged"), tx.get("notes", ""),
-        ])
+            tx.get("tag") or "untagged", tx.get("notes", ""),
+        ]))
     output.seek(0)
     return StreamingResponse(
         iter([output.getvalue()]),
@@ -1233,6 +1410,8 @@ async def create_csv_profile_endpoint(name: str, delimiter: str = ",",
                                        date_format: str = "YYYY-MM-DD",
                                        amount_positive: str = "positive",
                                        _auth: None = Depends(require_auth)):
+    if len(delimiter) != 1:
+        raise HTTPException(400, "Delimiter must be a single character")
     pid = await db.create_csv_profile(name, delimiter, date_col, desc_col,
                                        amount_col, has_header, date_format, amount_positive)
     return {"id": pid}
@@ -1244,104 +1423,144 @@ async def delete_csv_profile_endpoint(profile_id: int, _auth: None = Depends(req
     return {"success": True}
 
 
-@app.post("/api/csv/preview", summary="Parse CSV and preview first rows")
-async def csv_preview(csv_text: str, delimiter: str = ",",
-                      _auth: None = Depends(require_auth)):
+_MAX_CSV_BYTES = 10 * 1024 * 1024
+_CSV_DATE_FORMATS = {
+    "YYYY-MM-DD": ("%Y-%m-%d",),
+    "MM/DD/YYYY": ("%m/%d/%Y", "%m/%d/%y"),
+    "DD/MM/YYYY": ("%d/%m/%Y", "%d/%m/%y"),
+}
+_THOUSANDS = re.compile(r"^\D*\d{1,3}(,\d{3})+(\.\d+)?$")
+
+
+async def _csv_form(request: Request):
+    """Read the form here: FastAPI's own parsing caps each field at 1 MB."""
+    form = await request.form(max_part_size=_MAX_CSV_BYTES)
+    text = form.get("csv_text")
+    if isinstance(text, str):
+        text = text.removeprefix("\ufeff")  # Excel's byte order mark
+    if not isinstance(text, str) or not text:
+        raise HTTPException(422, "csv_text is required")
+    delimiter = form.get("delimiter") or ","
+    if len(delimiter) != 1 or delimiter in '\r\n"':
+        raise HTTPException(400, "Delimiter must be a single character")
+    return form, text, delimiter
+
+
+def _form_int(form, key: str, default=None):
+    value = form.get(key)
+    if value in (None, ""):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise HTTPException(422, f"{key} must be a whole number")
+
+
+def _csv_rows(text: str, delimiter: str) -> list[list[str]]:
     import csv
     import io
-    reader = csv.reader(io.StringIO(csv_text), delimiter=delimiter)
-    rows = []
-    headers = None
-    for i, row in enumerate(reader):
-        if i == 0:
-            headers = row
-        elif i <= 5:
-            rows.append(row)
-        else:
-            break
-    return {"headers": headers or [], "preview": rows, "total_rows": csv_text.strip().count("\n") + 1}
+    try:
+        reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+        return [row for row in reader if row]  # blank lines parse as empty rows
+    except csv.Error as e:
+        raise HTTPException(400, f"Could not parse CSV: {e}")
+
+
+def _csv_date(value: str, date_format: str) -> str:
+    for fmt in _CSV_DATE_FORMATS[date_format]:
+        try:
+            return datetime.strptime(value.strip(), fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+    raise ValueError(f"not a {date_format} date")
+
+
+def _csv_amount(value: str) -> float:
+    text = value.strip().replace("$", "").strip()
+    # A comma anywhere else is likely a decimal comma: don't guess.
+    if "," in text and not _THOUSANDS.match(text):
+        raise ValueError("ambiguous comma in amount")
+    amount = float(text.replace(",", ""))
+    if not math.isfinite(amount):
+        raise ValueError("amount is not a finite number")
+    return amount
+
+
+def _is_header(row: list[str], date_col: int, amount_col: int, date_format: str) -> bool:
+    """A header row has neither a readable date nor a readable amount."""
+    for col, parse in ((date_col, lambda v: _csv_date(v, date_format)),
+                       (amount_col, _csv_amount)):
+        if col < len(row):
+            try:
+                parse(row[col])
+                return False
+            except ValueError:
+                pass
+    return True
+
+
+@app.post("/api/csv/preview", summary="Parse CSV and preview first rows")
+async def csv_preview(request: Request, _auth: None = Depends(require_auth)):
+    _, csv_text, delimiter = await _csv_form(request)
+    rows = _csv_rows(csv_text, delimiter)
+    return {"headers": rows[0] if rows else [], "preview": rows[1:6],
+            "total_rows": csv_text.strip().count("\n") + 1}
 
 
 @app.post("/api/csv/import", summary="Import CSV transactions")
-async def csv_import(csv_text: str, delimiter: str = ",",
-                     date_col: int = 0, desc_col: int = 1, amount_col: int = 2,
-                     account_id: int = None, category_id: int = None,
-                     date_format: str = "YYYY-MM-DD",
-                     amount_positive: str = "positive",
-                     profile_name: str = None,
-                     _auth: None = Depends(require_auth)):
-    import csv
-    import io
-    from datetime import datetime as _dt
+async def csv_import(request: Request, _auth: None = Depends(require_auth)):
+    form, csv_text, delimiter = await _csv_form(request)
+    date_col = _form_int(form, "date_col", 0)
+    desc_col = _form_int(form, "desc_col", 1)
+    amount_col = _form_int(form, "amount_col", 2)
+    account_id = _form_int(form, "account_id")
+    category_id = _form_int(form, "category_id")
+    date_format = form.get("date_format") or "YYYY-MM-DD"
+    amount_positive = form.get("amount_positive") or "positive"
+    profile_name = form.get("profile_name")
+    if date_format not in _CSV_DATE_FORMATS:
+        raise HTTPException(400, "Unknown date format")
+    if min(date_col, desc_col, amount_col) < 0:
+        raise HTTPException(422, "Column numbers cannot be negative")
+
+    rows = _csv_rows(csv_text, delimiter)
+    if not rows:
+        return {"success": False, "message": "Empty CSV"}
+
+    # Get default account if not specified
+    accounts = await db.get_accounts()
+    if not account_id:
+        account_id = accounts[0]["id"] if accounts else None
+        if not account_id:
+            return {"success": False, "message": "No account specified and no accounts exist"}
+    elif account_id not in {a["id"] for a in accounts}:
+        raise HTTPException(404, "Account not found")
 
     # Save profile if requested
     if profile_name:
         await db.create_csv_profile(profile_name, delimiter, date_col, desc_col,
                                      amount_col, 1, date_format, amount_positive)
 
-    reader = csv.reader(io.StringIO(csv_text), delimiter=delimiter)
-    rows = list(reader)
-    if not rows:
-        return {"success": False, "message": "Empty CSV"}
+    if _is_header(rows[0], date_col, amount_col, date_format):
+        rows = rows[1:]
 
-    # Skip header if first row looks like headers
-    start = 1 if rows[0][0].isalpha() else 0
-
-    # Get default account if not specified
-    if not account_id:
-        accounts = await db.get_accounts()
-        account_id = accounts[0]["id"] if accounts else None
-    if not account_id:
-        return {"success": False, "message": "No account specified and no accounts exist"}
-
-    imported = 0
+    parsed = []
     skipped = 0
-    today = _dt.utcnow().strftime("%Y-%m-%d")
-
-    for row in rows[start:]:
+    for row in rows:
         try:
-            # Parse date
-            date_str = row[date_col].strip() if date_col < len(row) else today
-            if date_format == "MM/DD/YYYY" and "/" in date_str:
-                parts = date_str.split("/")
-                date_str = f"{parts[2]}-{parts[0]:0>2}-{parts[1]:0>2}"
-            elif date_format == "DD/MM/YYYY" and "/" in date_str:
-                parts = date_str.split("/")
-                date_str = f"{parts[2]}-{parts[1]:0>2}-{parts[0]:0>2}"
-
-            # Parse description
+            date_str = _csv_date(row[date_col], date_format)
             desc = row[desc_col].strip() if desc_col < len(row) else ""
-
-            # Parse amount
-            amount_str = row[amount_col].strip().replace("$", "").replace(",", "") if amount_col < len(row) else "0"
-            amount = float(amount_str)
-            if amount_positive == "absolute":
-                # Heuristic: negative if description contains certain keywords
-                neg_words = ["payment", "purchase", "debit", "fee", "charge", "withdrawal"]
-                if any(w in desc.lower() for w in neg_words):
-                    amount = -abs(amount)
-                elif amount > 0:
-                    amount = -abs(amount)  # Default to expense for absolute mode
-
-            # Determine type
-            tx_type = "income" if amount > 0 else "expense"
-
-            # Auto-categorize
-            cat_id = category_id
-            if not cat_id:
-                rule = await db.match_rule(desc)
-                if rule:
-                    cat_id = rule["category_id"]
-
-            await db.insert_transaction(
-                proposal_id=None, account_id=account_id, category_id=cat_id,
-                date=date_str, description=desc, amount=amount, tx_type=tx_type,
-            )
-            imported += 1
+            amount = _csv_amount(row[amount_col])
         except (ValueError, IndexError):
             skipped += 1
+            continue
+        if amount_positive == "absolute":
+            # Unsigned exports: every row is treated as money going out.
+            amount = -abs(amount)
+        parsed.append((date_str, desc, amount, "income" if amount > 0 else "expense"))
 
-    return {"success": True, "imported": imported, "skipped": skipped}
+    await db.import_transactions(account_id, category_id, parsed)
+    return {"success": True, "imported": len(parsed), "skipped": skipped}
 
 
 # ── Updated Dashboard with monthly trend ─────────────────────
@@ -1394,7 +1613,14 @@ async def get_dashboard(_auth: None = Depends(require_auth)):
         "recent_transactions": recent,
         "monthly_trend": monthly_trend,
         "budgets": budget_status,
+        "reminders": await db.get_reminders(),
     }
+
+
+@app.get("/sw.js", include_in_schema=False)
+async def service_worker():
+    # Served from the root: under /static/ it could never control the page.
+    return FileResponse("static/sw.js", media_type="application/javascript")
 
 
 @app.get("/", response_class=HTMLResponse)

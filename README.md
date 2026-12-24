@@ -48,7 +48,7 @@ uvicorn main:app --port 8000
 **Docker:**
 ```bash
 docker build -t pacioli .
-docker run -p 8000:8000 -e GOOGLE_API_KEY=your-key pacioli
+docker run -p 8000:8000 -v pacioli-data:/app/data -e GOOGLE_API_KEY=your-key pacioli
 ```
 
 ---
@@ -93,8 +93,9 @@ All config in `config.py`, overridable via env vars:
 | `GOOGLE_API_KEY` | _(required)_ | Gemini API key |
 | `AI_MODEL` | `gemini-3.1-flash-lite` | LLM model |
 | `APP_PASSWORD` | _(empty)_ | API auth (empty = disabled) |
+| `ALLOWED_HOSTS` | _(empty)_ | Host names accepted without `APP_PASSWORD`, besides `localhost` and IP addresses |
 | `DEFAULT_CURRENCY` | `USD` | Base currency for reports |
-| `FISCAL_YEAR` | `2026` | Out-of-period warnings |
+| `FISCAL_YEAR` | _(current year)_ | Out-of-period warnings |
 | `BACKUP_INTERVAL_HOURS` | `24` | Ledger backup frequency |
 
 See `.env.example` for the full list.
@@ -116,8 +117,8 @@ pacioli/
 ├── static/            # Frontend (HTML + CSS + JS)
 ├── tests/             # pytest suite
 ├── Dockerfile         # Container build
-└── data/
-    └── ledger.template.xlsx  # Starter ledger (auto-seeded on first run)
+├── templates/         # Starter ledger (auto-seeded on first run)
+└── data/              # Your books (created at runtime)
 ```
 
 ---

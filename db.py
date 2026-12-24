@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from calendar import monthrange
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Optional
@@ -192,7 +193,48 @@ async def init_db():
             await db.execute("ALTER TABLE transactions ADD COLUMN exchange_rate REAL DEFAULT 1.0")
         except Exception:
             pass
+        await _migrate(db)
     await seed_personal_tables()
+
+
+async def _migrate(db):
+    """One-time data fixes, tracked with PRAGMA user_version."""
+    version = (await (await db.execute("PRAGMA user_version")).fetchone())[0]
+    if version >= 1:
+        return
+    await _backup_before_upgrade(db)
+    # Older releases kept snapshots after an undo. The undone snapshot, and any
+    # taken between it and the undo, would now look like applied changes.
+    await db.execute("""
+        DELETE FROM ledger_snapshots WHERE id IN (
+            SELECT s.id
+            FROM audit_log a
+            JOIN ledger_snapshots u ON u.proposal_id = a.proposal_id
+            JOIN ledger_snapshots s
+              ON s.proposal_id = a.proposal_id
+              OR (s.id > u.id AND s.created_at <= a.executed_at)
+            WHERE a.action_index = -1
+        )""")
+    # Older releases saved executed recurring expenses as positive amounts.
+    await db.execute(
+        "UPDATE transactions SET amount = -amount WHERE type = 'expense' AND amount > 0"
+    )
+    await db.execute("PRAGMA user_version = 1")
+
+
+async def _backup_before_upgrade(db):
+    """Copy the database aside if the upgrade is about to change anything in it."""
+    cursor = await db.execute(
+        """SELECT EXISTS(SELECT 1 FROM transactions WHERE type = 'expense' AND amount > 0)
+               OR EXISTS(SELECT 1 FROM audit_log WHERE action_index = -1)"""
+    )
+    if not (await cursor.fetchone())[0]:
+        return
+    # A new name each time: an earlier backup is never overwritten.
+    path = f"{DB_PATH}.pre-upgrade-{datetime.now():%Y%m%d_%H%M%S_%f}.bak"
+    async with aiosqlite.connect(path) as target:
+        await db.backup(target)
+    logger.info("Database backed up before upgrade: %s", path)
 
 
 async def insert_chat_message(role: str, content: str,
@@ -253,7 +295,9 @@ async def get_proposals(limit: int = 10, offset: int = 0) -> tuple[list[dict], i
         total = (await cursor.fetchone())[0]
         # Get page
         cursor = await db.execute(
-            """SELECT id, status, user_message, ai_reasoning, created_at
+            """SELECT id, status, user_message, ai_reasoning, created_at,
+                      EXISTS(SELECT 1 FROM audit_log a WHERE a.proposal_id = proposals.id
+                             AND a.action_index = -1) AS undone
                FROM proposals ORDER BY id DESC LIMIT ? OFFSET ?""",
             (limit, offset),
         )
@@ -261,11 +305,31 @@ async def get_proposals(limit: int = 10, offset: int = 0) -> tuple[list[dict], i
         return [dict(row) for row in rows], total
 
 
+async def get_audit_entries(proposal_id: int) -> dict[int, dict]:
+    """Audit rows of one proposal, keyed by action index (-1 marks an undo)."""
+    async with _conn() as db:
+        cursor = await db.execute(
+            "SELECT * FROM audit_log WHERE proposal_id = ?", (proposal_id,)
+        )
+        return {row["action_index"]: dict(row) for row in await cursor.fetchall()}
+
+
 async def approve_proposal_atomic(proposal_id: int) -> bool:
     """Atomically transition pending -> executed. Returns True if the update succeeded."""
     async with _conn() as db:
         cursor = await db.execute(
             """UPDATE proposals SET status = 'executed', executed_at = ?
+               WHERE id = ? AND status = 'pending'""",
+            (datetime.utcnow().isoformat(), proposal_id),
+        )
+        return cursor.rowcount > 0
+
+
+async def reject_proposal_atomic(proposal_id: int) -> bool:
+    """Atomically transition pending -> rejected. Returns True if the update succeeded."""
+    async with _conn() as db:
+        cursor = await db.execute(
+            """UPDATE proposals SET status = 'rejected', rejected_at = ?
                WHERE id = ? AND status = 'pending'""",
             (datetime.utcnow().isoformat(), proposal_id),
         )
@@ -303,6 +367,26 @@ async def get_snapshot(proposal_id: int) -> Optional[bytes]:
         )
         row = await cursor.fetchone()
         return row[0] if row else None
+
+
+async def get_newer_snapshot_proposal(proposal_id: int) -> Optional[int]:
+    """Return the latest proposal applied after this one and not yet undone."""
+    async with _conn() as db:
+        cursor = await db.execute(
+            """SELECT proposal_id FROM ledger_snapshots
+               WHERE id > (SELECT MAX(id) FROM ledger_snapshots WHERE proposal_id = ?)
+               ORDER BY id DESC LIMIT 1""",
+            (proposal_id,),
+        )
+        row = await cursor.fetchone()
+        return row[0] if row else None
+
+
+async def delete_snapshot(proposal_id: int):
+    async with _conn() as db:
+        await db.execute(
+            "DELETE FROM ledger_snapshots WHERE proposal_id = ?", (proposal_id,)
+        )
 
 
 async def save_snapshot(proposal_id: int, snapshot_bytes: bytes):
@@ -414,6 +498,21 @@ async def create_account(name: str, acc_type: str, currency: str = "USD") -> int
         return cursor.lastrowid
 
 
+async def get_account_by_name(name: str) -> Optional[dict]:
+    async with _conn() as db:
+        cursor = await db.execute("SELECT * FROM accounts WHERE name = ?", (name,))
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+
+async def restore_account(account_id: int, acc_type: str, currency: str):
+    async with _conn() as db:
+        await db.execute(
+            "UPDATE accounts SET is_active = 1, type = ?, currency = ? WHERE id = ?",
+            (acc_type, currency, account_id),
+        )
+
+
 async def update_account(account_id: int, name: str = None, acc_type: str = None):
     async with _conn() as db:
         fields, vals = [], []
@@ -512,6 +611,24 @@ async def get_transactions(limit: int = 50, offset: int = 0,
         return [dict(row) for row in await cursor.fetchall()]
 
 
+async def get_transaction(transaction_id: int) -> Optional[dict]:
+    async with _conn() as db:
+        cursor = await db.execute(
+            "SELECT * FROM transactions WHERE id = ?", (transaction_id,)
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+
+async def get_all_rows(table: str) -> list[dict]:
+    """Whole table, for the full-data export."""
+    if table not in ("budgets", "tax_tags", "reminders", "csv_profiles"):
+        raise ValueError(f"Table '{table}' is not exportable")
+    async with _conn() as db:
+        cursor = await db.execute(f"SELECT * FROM {table} ORDER BY id")
+        return [dict(row) for row in await cursor.fetchall()]
+
+
 async def update_transaction_category(transaction_id: int, category_id: int):
     async with _conn() as db:
         await db.execute(
@@ -535,7 +652,7 @@ async def get_monthly_summary(year: int, month: int) -> dict:
         month_str = f"{year}-{month:02d}"
         cursor = await db.execute(
             """SELECT type, COALESCE(SUM(amount), 0)
-               FROM transactions WHERE date LIKE ?
+               FROM transactions WHERE date LIKE ? AND transfer_pair_id IS NULL
                GROUP BY type""",
             (f"{month_str}%",),
         )
@@ -553,7 +670,7 @@ async def get_category_breakdown(year: int, month: int) -> list[dict]:
             """SELECT c.name, c.icon, COALESCE(SUM(ABS(t.amount)), 0) as total
                FROM transactions t
                LEFT JOIN categories c ON t.category_id = c.id
-               WHERE t.date LIKE ? AND t.type = 'expense'
+               WHERE t.date LIKE ? AND t.type = 'expense' AND t.transfer_pair_id IS NULL
                GROUP BY t.category_id
                ORDER BY total DESC""",
             (f"{month_str}%",),
@@ -591,23 +708,47 @@ async def delete_rule(rule_id: int):
         )
 
 
-async def match_rule(description: str) -> Optional[dict]:
+async def match_rule(description: str, account_id: int = None) -> Optional[dict]:
     """Find a categorization rule matching the transaction description."""
     async with _conn() as db:
-        desc_lower = description.lower()
-        cursor = await db.execute(
-            "SELECT * FROM categorization_rules ORDER BY priority DESC, use_count DESC"
-        )
-        for row in await cursor.fetchall():
-            rule = dict(row)
-            if rule["pattern"] in desc_lower:
-                # Increment use count
-                await db.execute(
-                    "UPDATE categorization_rules SET use_count = use_count + 1 WHERE id = ?",
-                    (rule["id"],),
-                )
-                return rule
-        return None
+        return await _match_rule(db, description, account_id)
+
+
+async def _match_rule(db, description: str, account_id: int) -> Optional[dict]:
+    desc_lower = description.lower()
+    cursor = await db.execute(
+        """SELECT * FROM categorization_rules
+           WHERE account_id IS NULL OR account_id = ?
+           ORDER BY priority DESC, use_count DESC""",
+        (account_id,),
+    )
+    for row in await cursor.fetchall():
+        rule = dict(row)
+        if rule["pattern"] in desc_lower:
+            # Increment use count
+            await db.execute(
+                "UPDATE categorization_rules SET use_count = use_count + 1 WHERE id = ?",
+                (rule["id"],),
+            )
+            return rule
+    return None
+
+
+async def import_transactions(account_id: int, category_id: Optional[int],
+                              rows: list[tuple]):
+    """Insert (date, description, amount, type) rows in one transaction."""
+    async with _conn() as db:
+        for date, description, amount, tx_type in rows:
+            cat_id = category_id
+            if not cat_id:
+                rule = await _match_rule(db, description, account_id)
+                cat_id = rule["category_id"] if rule else None
+            await db.execute(
+                """INSERT INTO transactions
+                   (account_id, category_id, date, description, amount, type)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (account_id, cat_id, date, description, amount, tx_type),
+            )
 
 
 async def learn_rule(description: str, category_id: int):
@@ -696,34 +837,37 @@ async def get_due_recurring() -> list[dict]:
         return [dict(row) for row in await cursor.fetchall()]
 
 
-async def advance_recurring(recurring_id: int, frequency: str, current_date: str):
-    """Advance next_date based on frequency."""
+async def advance_recurring(recurring_id: int, frequency: str, current_date: str,
+                            after: str = None):
+    """Move next_date on by one period, or to the first period past ``after``.
+
+    Counting from the current due date keeps the day of the week or month.
+    """
     from datetime import timedelta
-    d = datetime.strptime(current_date, "%Y-%m-%d")
-    if frequency == "weekly":
-        d += timedelta(weeks=1)
-    elif frequency == "biweekly":
-        d += timedelta(weeks=2)
-    elif frequency == "monthly":
-        month = d.month + 1
-        year = d.year
-        if month > 12:
-            month = 1
-            year += 1
-        d = d.replace(year=year, month=month)
-    elif frequency == "quarterly":
-        month = d.month + 3
-        year = d.year
-        while month > 12:
-            month -= 12
-            year += 1
-        d = d.replace(year=year, month=month)
-    elif frequency == "yearly":
-        d = d.replace(year=d.year + 1)
+    due = datetime.strptime(current_date, "%Y-%m-%d")
+    weeks = {"weekly": 1, "biweekly": 2}
+    months = {"monthly": 1, "quarterly": 3, "yearly": 12}
+
+    def step(k: int) -> str:
+        d = due
+        if frequency in weeks:
+            d += timedelta(weeks=k * weeks[frequency])
+        elif frequency in months:
+            year, month = divmod(d.year * 12 + d.month - 1 + k * months[frequency], 12)
+            # Clamp to month end: there is no 31 February.
+            day = min(d.day, monthrange(year, month + 1)[1])
+            d = d.replace(year=year, month=month + 1, day=day)
+        return d.strftime("%Y-%m-%d")
+
+    k = 1
+    next_date = step(k)
+    while after and next_date <= after and (frequency in weeks or frequency in months):
+        k += 1
+        next_date = step(k)
     async with _conn() as db:
         await db.execute(
             "UPDATE recurring_transactions SET next_date = ? WHERE id = ?",
-            (d.strftime("%Y-%m-%d"), recurring_id),
+            (next_date, recurring_id),
         )
 
 
@@ -770,6 +914,7 @@ async def get_budget_status(year: int, month: int) -> list[dict]:
                LEFT JOIN categories c ON b.category_id = c.id
                LEFT JOIN transactions t ON t.category_id = b.category_id
                    AND t.date LIKE ? AND t.type = 'expense'
+                   AND t.transfer_pair_id IS NULL
                WHERE b.year = ? AND b.month = ?
                GROUP BY b.id
                ORDER BY c.name""",
@@ -838,28 +983,40 @@ async def get_tax_summary(year: int) -> dict:
             """SELECT tt.tag, COALESCE(SUM(ABS(t.amount)), 0) as total, COUNT(*) as count
                FROM tax_tags tt
                JOIN transactions t ON tt.transaction_id = t.id
-               WHERE t.date LIKE ?
+               WHERE t.date LIKE ? AND t.transfer_pair_id IS NULL
                GROUP BY tt.tag""",
             (f"{year}%",),
         )
         by_tag = {row[0]: {"total": row[1], "count": row[2]} for row in await cursor.fetchall()}
 
+        # Only money spent can be deducted: income tagged "business" must not
+        # be subtracted from income.
+        cursor = await db.execute(
+            """SELECT tt.tag, COALESCE(SUM(ABS(t.amount)), 0)
+               FROM tax_tags tt
+               JOIN transactions t ON tt.transaction_id = t.id
+               WHERE t.date LIKE ? AND t.type = 'expense' AND t.transfer_pair_id IS NULL
+               GROUP BY tt.tag""",
+            (f"{year}%",),
+        )
+        spent = {row[0]: row[1] for row in await cursor.fetchall()}
+
         # Total income
         cursor = await db.execute(
-            "SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE date LIKE ? AND type = 'income'",
+            "SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE date LIKE ? AND type = 'income' AND transfer_pair_id IS NULL",
             (f"{year}%",),
         )
         total_income = (await cursor.fetchone())[0]
 
         # Total expenses
         cursor = await db.execute(
-            "SELECT COALESCE(SUM(ABS(amount)), 0) FROM transactions WHERE date LIKE ? AND type = 'expense'",
+            "SELECT COALESCE(SUM(ABS(amount)), 0) FROM transactions WHERE date LIKE ? AND type = 'expense' AND transfer_pair_id IS NULL",
             (f"{year}%",),
         )
         total_expenses = (await cursor.fetchone())[0]
 
-        total_deductible = by_tag.get("deductible", {}).get("total", 0)
-        total_business = by_tag.get("business", {}).get("total", 0)
+        total_deductible = spent.get("deductible", 0)
+        total_business = spent.get("business", 0)
         taxable_income = total_income - total_deductible - total_business
 
         return {
@@ -882,7 +1039,7 @@ async def get_tagged_transactions(year: int, tag: str = None) -> list[dict]:
             LEFT JOIN tax_tags tt ON t.id = tt.transaction_id
             LEFT JOIN categories c ON t.category_id = c.id
             LEFT JOIN accounts a ON t.account_id = a.id
-            WHERE t.date LIKE ?
+            WHERE t.date LIKE ? AND t.transfer_pair_id IS NULL
         """
         params: list = [f"{year}%"]
         if tag:
@@ -928,13 +1085,20 @@ async def create_csv_profile(name: str, delimiter: str, date_col: int, desc_col:
                               date_format: str = "YYYY-MM-DD",
                               amount_positive: str = "positive") -> int:
     async with _conn() as db:
-        cursor = await db.execute(
+        # Saving under an existing name updates that profile.
+        await db.execute(
             """INSERT INTO csv_profiles
                (name, delimiter, date_col, desc_col, amount_col, has_header, date_format, amount_positive)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(name) DO UPDATE SET
+                 delimiter = excluded.delimiter, date_col = excluded.date_col,
+                 desc_col = excluded.desc_col, amount_col = excluded.amount_col,
+                 has_header = excluded.has_header, date_format = excluded.date_format,
+                 amount_positive = excluded.amount_positive""",
             (name, delimiter, date_col, desc_col, amount_col, has_header, date_format, amount_positive),
         )
-        return cursor.lastrowid
+        cursor = await db.execute("SELECT id FROM csv_profiles WHERE name = ?", (name,))
+        return (await cursor.fetchone())[0]
 
 
 async def delete_csv_profile(profile_id: int):
