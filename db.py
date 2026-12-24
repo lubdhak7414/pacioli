@@ -214,6 +214,10 @@ async def _migrate(db):
               OR (s.id > u.id AND s.created_at <= a.executed_at)
             WHERE a.action_index = -1
         )""")
+    # Older releases saved executed recurring expenses as positive amounts.
+    await db.execute(
+        "UPDATE transactions SET amount = -amount WHERE type = 'expense' AND amount > 0"
+    )
     await db.execute("PRAGMA user_version = 1")
 
 
@@ -478,6 +482,21 @@ async def create_account(name: str, acc_type: str, currency: str = "USD") -> int
         return cursor.lastrowid
 
 
+async def get_account_by_name(name: str) -> Optional[dict]:
+    async with _conn() as db:
+        cursor = await db.execute("SELECT * FROM accounts WHERE name = ?", (name,))
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+
+async def restore_account(account_id: int, acc_type: str, currency: str):
+    async with _conn() as db:
+        await db.execute(
+            "UPDATE accounts SET is_active = 1, type = ?, currency = ? WHERE id = ?",
+            (acc_type, currency, account_id),
+        )
+
+
 async def update_account(account_id: int, name: str = None, acc_type: str = None):
     async with _conn() as db:
         fields, vals = [], []
@@ -573,6 +592,24 @@ async def get_transactions(limit: int = 50, offset: int = 0,
         query += " ORDER BY t.date DESC, t.id DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
         cursor = await db.execute(query, params)
+        return [dict(row) for row in await cursor.fetchall()]
+
+
+async def get_transaction(transaction_id: int) -> Optional[dict]:
+    async with _conn() as db:
+        cursor = await db.execute(
+            "SELECT * FROM transactions WHERE id = ?", (transaction_id,)
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+
+async def get_all_rows(table: str) -> list[dict]:
+    """Whole table, for the full-data export."""
+    if table not in ("budgets", "tax_tags", "reminders", "csv_profiles"):
+        raise ValueError(f"Table '{table}' is not exportable")
+    async with _conn() as db:
+        cursor = await db.execute(f"SELECT * FROM {table} ORDER BY id")
         return [dict(row) for row in await cursor.fetchall()]
 
 
@@ -784,24 +821,37 @@ async def get_due_recurring() -> list[dict]:
         return [dict(row) for row in await cursor.fetchall()]
 
 
-async def advance_recurring(recurring_id: int, frequency: str, current_date: str):
-    """Advance next_date based on frequency."""
+async def advance_recurring(recurring_id: int, frequency: str, current_date: str,
+                            after: str = None):
+    """Move next_date on by one period, or to the first period past ``after``.
+
+    Counting from the current due date keeps the day of the week or month.
+    """
     from datetime import timedelta
-    d = datetime.strptime(current_date, "%Y-%m-%d")
+    due = datetime.strptime(current_date, "%Y-%m-%d")
+    weeks = {"weekly": 1, "biweekly": 2}
     months = {"monthly": 1, "quarterly": 3, "yearly": 12}
-    if frequency == "weekly":
-        d += timedelta(weeks=1)
-    elif frequency == "biweekly":
-        d += timedelta(weeks=2)
-    elif frequency in months:
-        year, month = divmod(d.year * 12 + d.month - 1 + months[frequency], 12)
-        # Clamp to month end: there is no 31 February.
-        day = min(d.day, monthrange(year, month + 1)[1])
-        d = d.replace(year=year, month=month + 1, day=day)
+
+    def step(k: int) -> str:
+        d = due
+        if frequency in weeks:
+            d += timedelta(weeks=k * weeks[frequency])
+        elif frequency in months:
+            year, month = divmod(d.year * 12 + d.month - 1 + k * months[frequency], 12)
+            # Clamp to month end: there is no 31 February.
+            day = min(d.day, monthrange(year, month + 1)[1])
+            d = d.replace(year=year, month=month + 1, day=day)
+        return d.strftime("%Y-%m-%d")
+
+    k = 1
+    next_date = step(k)
+    while after and next_date <= after and (frequency in weeks or frequency in months):
+        k += 1
+        next_date = step(k)
     async with _conn() as db:
         await db.execute(
             "UPDATE recurring_transactions SET next_date = ? WHERE id = ?",
-            (d.strftime("%Y-%m-%d"), recurring_id),
+            (next_date, recurring_id),
         )
 
 

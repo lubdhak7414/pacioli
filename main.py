@@ -11,8 +11,9 @@ import shutil
 import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date as Date, datetime
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
 import aiosqlite
@@ -54,6 +55,10 @@ _ledger_write_lock = asyncio.Lock()
 
 # ── Rate limiting ──────────────────────────────────────────────────
 limiter = Limiter(key_func=get_remote_address)
+
+AccountType = Literal["checking", "savings", "credit", "cash", "investment"]
+Frequency = Literal["weekly", "biweekly", "monthly", "quarterly", "yearly"]
+TaxTag = Literal["deductible", "non-deductible", "business", "personal", "capital_gains"]
 
 # ── Input sanitisation ────────────────────────────────────────────
 _ROLE_TAGS = re.compile(r"\[(SYSTEM|ASSISTANT|INST|USER)\]", re.IGNORECASE)
@@ -105,12 +110,12 @@ def _trim_for_context(history: list[dict], max_chars: int = 600) -> list[dict]:
 def _render_ai_report(report: dict) -> str:
     """Fallback renderer when the report type can't be computed locally."""
     text = f"**{report.get('title', 'Report')}**\n\n"
-    for section in report.get("sections", []):
+    for section in report.get("sections") or []:
         text += f"### {section.get('heading', '')}\n"
-        for line in section.get("lines", []):
+        for line in section.get("lines") or []:
             acct = line.get("account", "")
             num = line.get("account_number", "")
-            amt = line.get("amount", 0)
+            amt = float(str(line.get("amount") or 0).replace(",", "").replace("$", ""))
             text += f"  - {acct} ({num}): ${amt:,.2f}\n"
         text += "\n"
     text += "\n_Note: figures could not be recomputed from the ledger; shown as estimated by the AI._"
@@ -343,7 +348,12 @@ async def chat(request: Request, chat_req: ChatRequest,
                 report_text = report_engine.render_markdown(computed)
             else:
                 # Unknown report type — fall back to the AI's structure.
-                report_text = _render_ai_report(report)
+                try:
+                    report_text = _render_ai_report(report)
+                except (AttributeError, TypeError, ValueError) as e:
+                    logger.error("Unreadable AI report: %s", e)
+                    report_text = ("The AI response was not in the expected format. "
+                                   "Please try rephrasing.")
 
             await db.insert_chat_message("assistant", report_text)
             return ChatResponse(assistant_message=report_text)
@@ -914,6 +924,13 @@ async def download_transactions_csv(_auth: None = Depends(require_auth)):
 
 # ── Personal Bookkeeping Endpoints ────────────────────────────
 
+async def _require_accounts(*account_ids: int):
+    """SQLite foreign keys are off: stop money going to a missing account."""
+    active = {a["id"] for a in await db.get_accounts()}
+    if not set(account_ids) <= active:
+        raise HTTPException(404, "Account not found")
+
+
 @app.get("/api/accounts", summary="List all accounts")
 async def list_accounts(_auth: None = Depends(require_auth)):
     accounts = await db.get_accounts()
@@ -924,15 +941,28 @@ async def list_accounts(_auth: None = Depends(require_auth)):
 
 
 @app.post("/api/accounts", summary="Create an account")
-async def create_account_endpoint(name: str, acc_type: str, currency: str = "USD",
+async def create_account_endpoint(name: str, acc_type: AccountType, currency: str = "USD",
                                    _auth: None = Depends(require_auth)):
-    acc_id = await db.create_account(name, acc_type, currency)
+    existing = await db.get_account_by_name(name)
+    if existing and existing["is_active"]:
+        raise HTTPException(409, f"An account named '{name}' already exists")
+    if existing:
+        # Removal only hides an account, so adding the name again restores it.
+        acc_id = existing["id"]
+        await db.restore_account(acc_id, acc_type, currency)
+    else:
+        acc_id = await db.create_account(name, acc_type, currency)
     return {"id": acc_id, "name": name, "type": acc_type}
 
 
 @app.put("/api/accounts/{account_id}", summary="Update an account")
-async def update_account_endpoint(account_id: int, name: str = None, acc_type: str = None,
+async def update_account_endpoint(account_id: int, name: str = None,
+                                   acc_type: AccountType = None,
                                    _auth: None = Depends(require_auth)):
+    existing = await db.get_account_by_name(name) if name is not None else None
+    if existing and existing["id"] != account_id:
+        removed = "" if existing["is_active"] else " (removed)"
+        raise HTTPException(409, f"An account{removed} is already named '{name}'")
     await db.update_account(account_id, name, acc_type)
     return {"success": True}
 
@@ -952,6 +982,10 @@ async def list_categories(_auth: None = Depends(require_auth)):
 @app.post("/api/categories", summary="Create a category")
 async def create_category_endpoint(name: str, parent_id: int = None, icon: str = "",
                                     _auth: None = Depends(require_auth)):
+    # UNIQUE(name, parent_id) does not apply when parent_id is NULL.
+    if any(c["name"] == name and c["parent_id"] == parent_id
+           for c in await db.get_categories()):
+        raise HTTPException(409, f"Category '{name}' already exists")
     cat_id = await db.create_category(name, parent_id, icon)
     return {"id": cat_id, "name": name}
 
@@ -959,6 +993,11 @@ async def create_category_endpoint(name: str, parent_id: int = None, icon: str =
 @app.put("/api/categories/{category_id}", summary="Update a category")
 async def update_category_endpoint(category_id: int, name: str = None, icon: str = None,
                                     _auth: None = Depends(require_auth)):
+    categories = await db.get_categories()
+    current = next((c for c in categories if c["id"] == category_id), None)
+    if current and any(c["name"] == name and c["parent_id"] == current["parent_id"]
+                       and c["id"] != category_id for c in categories):
+        raise HTTPException(409, f"Category '{name}' already exists")
     await db.update_category(category_id, name, icon)
     return {"success": True}
 
@@ -974,13 +1013,13 @@ async def list_transactions(limit: int = 50, offset: int = 0,
 @app.post("/api/transactions/{tx_id}/categorize", summary="Assign category to transaction")
 async def categorize_transaction(tx_id: int, category_id: int,
                                   _auth: None = Depends(require_auth)):
+    tx = await db.get_transaction(tx_id)
+    if not tx:
+        raise HTTPException(404, "Transaction not found")
     await db.update_transaction_category(tx_id, category_id)
     # Learn from this categorization
-    txs = await db.get_transactions(limit=1)
-    for tx in txs:
-        if tx["id"] == tx_id and tx.get("description"):
-            await db.learn_rule(tx["description"], category_id)
-            break
+    if tx.get("description"):
+        await db.learn_rule(tx["description"], category_id)
     return {"success": True}
 
 
@@ -1029,22 +1068,28 @@ async def list_recurring(_auth: None = Depends(require_auth)):
 
 
 @app.post("/api/recurring", summary="Create recurring transaction")
-async def create_recurring_endpoint(account_id: int, category_id: int, description: str,
-                                     tx_type: str, frequency: str,
-                                     next_date: str,
+async def create_recurring_endpoint(account_id: int, description: str,
+                                     tx_type: Literal["income", "expense"],
+                                     frequency: Frequency, next_date: Date,
+                                     category_id: int = None,
                                      amount: float = Query(..., allow_inf_nan=False),
                                      _auth: None = Depends(require_auth)):
-    rid = await db.create_recurring(account_id, category_id, description, amount, tx_type, frequency, next_date)
+    await _require_accounts(account_id)
+    rid = await db.create_recurring(account_id, category_id, description, amount, tx_type,
+                                    frequency, next_date.isoformat())
     return {"id": rid}
 
 
 @app.put("/api/recurring/{recurring_id}", summary="Update recurring transaction")
 async def update_recurring_endpoint(recurring_id: int, description: str = None,
                                      amount: float = Query(None, allow_inf_nan=False),
-                                     frequency: str = None,
-                                     next_date: str = None, is_active: int = None,
+                                     frequency: Frequency = None,
+                                     next_date: Date = None, is_active: int = None,
                                      category_id: int = None, account_id: int = None,
                                      _auth: None = Depends(require_auth)):
+    if account_id is not None:
+        await _require_accounts(account_id)
+    next_date = next_date.isoformat() if next_date else None
     kwargs = {k: v for k, v in {"description": description, "amount": amount,
               "frequency": frequency, "next_date": next_date, "is_active": is_active,
               "category_id": category_id, "account_id": account_id}.items() if v is not None}
@@ -1068,6 +1113,9 @@ async def execute_recurring_endpoint(recurring_id: int, _auth: None = Depends(re
             break
     if not item:
         raise HTTPException(404, "Recurring transaction not found")
+    if not item["is_active"]:
+        raise HTTPException(409, "This recurring transaction is paused")
+    await _require_accounts(item["account_id"])
     today = datetime.utcnow().strftime("%Y-%m-%d")
     # Balances are a plain SUM(amount), so money going out must be negative.
     amount = abs(item["amount"])
@@ -1078,7 +1126,11 @@ async def execute_recurring_endpoint(recurring_id: int, _auth: None = Depends(re
         date=today, description=item["description"], amount=amount,
         tx_type=item["type"],
     )
-    await db.advance_recurring(recurring_id, item["frequency"], today)
+    try:
+        due = Date.fromisoformat(item["next_date"]).isoformat()
+    except ValueError:
+        due = today  # saved before dates were validated
+    await db.advance_recurring(recurring_id, item["frequency"], due, after=today)
     return {"success": True, "message": f"Executed: {item['description']}"}
 
 
@@ -1126,6 +1178,7 @@ async def create_transfer_endpoint(from_account_id: int, to_account_id: int,
         raise HTTPException(400, "Amount must be positive")
     if not date:
         date = datetime.utcnow().strftime("%Y-%m-%d")
+    await _require_accounts(from_account_id, to_account_id)
     pair_id = await db.create_transfer(from_account_id, to_account_id, amount, description, date)
     return {"transfer_pair_id": pair_id, "success": True}
 
@@ -1138,7 +1191,7 @@ async def export_transactions_csv(_auth: None = Depends(require_auth)):
     import io
     from fastapi.responses import StreamingResponse
 
-    txs = await db.get_transactions(limit=10000)
+    txs = await db.get_transactions(limit=-1)  # SQLite: no limit
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(["Date", "Description", "Account", "Category", "Amount", "Type", "Reference"])
@@ -1164,7 +1217,7 @@ async def export_data_json(_auth: None = Depends(require_auth)):
     for a in accounts:
         a["balance"] = await db.get_account_balance(a["id"])
     categories = await db.get_categories()
-    transactions = await db.get_transactions(limit=10000)
+    transactions = await db.get_transactions(limit=-1)
     rules = await db.get_rules()
     recurring = await db.get_recurring()
     return JSONResponse({
@@ -1173,7 +1226,11 @@ async def export_data_json(_auth: None = Depends(require_auth)):
         "transactions": transactions,
         "rules": rules,
         "recurring": recurring,
-    })
+        "budgets": await db.get_all_rows("budgets"),
+        "tax_tags": await db.get_all_rows("tax_tags"),
+        "reminders": await db.get_all_rows("reminders"),
+        "csv_profiles": await db.get_all_rows("csv_profiles"),
+    }, headers={"Content-Disposition": "attachment; filename=pacioli-export.json"})
 
 
 @app.get("/api/backups", summary="List available backups")
@@ -1238,7 +1295,7 @@ async def tax_transactions(year: int = None, tag: str = None,
 
 
 @app.post("/api/tax/tag", summary="Tag a transaction for tax purposes")
-async def tag_transaction_endpoint(transaction_id: int, tag: str, notes: str = "",
+async def tag_transaction_endpoint(transaction_id: int, tag: TaxTag, notes: str = "",
                                     _auth: None = Depends(require_auth)):
     await db.tag_transaction(transaction_id, tag, notes)
     return {"success": True}
@@ -1515,6 +1572,7 @@ async def get_dashboard(_auth: None = Depends(require_auth)):
         "recent_transactions": recent,
         "monthly_trend": monthly_trend,
         "budgets": budget_status,
+        "reminders": await db.get_reminders(),
     }
 
 

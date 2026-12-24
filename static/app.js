@@ -1368,7 +1368,7 @@ async function submitAddAccount() {
   try {
     var res = await apiFetch("/api/accounts?name=" + encodeURIComponent(name) + "&acc_type=" + type, { method: "POST" });
     if (res.ok) { showToast("Account created", "success"); loadAccounts(); loadDashboard(); }
-    else showToast("Failed to create account", "error");
+    else showToast((await res.json()).detail || "Failed to create account", "error");
   } catch (e) { showToast("Failed to create account", "error"); }
 }
 
@@ -1481,7 +1481,7 @@ async function loadRecurring() {
           '</div>' +
           '<div class="text-right flex items-center gap-2">' +
             '<span class="font-mono font-medium" style="color: ' + color + ';">' + sign + '$' + Math.abs(r.amount).toLocaleString(undefined, {minimumFractionDigits: 2}) + '</span>' +
-            '<button onclick="executeRecurring(' + r.id + ')" class="text-xs px-2 py-1 rounded" style="color: var(--primary);" title="Execute now">▶</button>' +
+            (r.is_active ? '<button onclick="executeRecurring(' + r.id + ')" class="text-xs px-2 py-1 rounded" style="color: var(--primary);" title="Execute now">▶</button>' : '') +
             '<button onclick="deleteRecurring(' + r.id + ')" class="text-xs px-2 py-1 rounded" style="color: var(--danger);" title="Pause">⏸</button>' +
           '</div>' +
         '</div>';
