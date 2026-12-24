@@ -2025,7 +2025,7 @@ async function csvImport() {
       loadDashboard();
       loadTransactions();
     } else {
-      showToast(data.message || "Import failed", "error");
+      showToast(data.message || data.detail || "Import failed", "error");
     }
   } catch (e) {
     showToast("Import failed", "error");

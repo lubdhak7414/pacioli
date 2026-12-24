@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiosqlite
-from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, FileResponse
 from pydantic import BaseModel, field_validator
 from slowapi import Limiter
@@ -1314,6 +1314,8 @@ async def create_csv_profile_endpoint(name: str, delimiter: str = ",",
                                        date_format: str = "YYYY-MM-DD",
                                        amount_positive: str = "positive",
                                        _auth: None = Depends(require_auth)):
+    if len(delimiter) != 1:
+        raise HTTPException(400, "Delimiter must be a single character")
     pid = await db.create_csv_profile(name, delimiter, date_col, desc_col,
                                        amount_col, has_header, date_format, amount_positive)
     return {"id": pid}
@@ -1325,107 +1327,142 @@ async def delete_csv_profile_endpoint(profile_id: int, _auth: None = Depends(req
     return {"success": True}
 
 
-@app.post("/api/csv/preview", summary="Parse CSV and preview first rows")
-async def csv_preview(csv_text: str = Form(...), delimiter: str = Form(","),
-                      _auth: None = Depends(require_auth)):
+_MAX_CSV_BYTES = 10 * 1024 * 1024
+_CSV_DATE_FORMATS = {
+    "YYYY-MM-DD": ("%Y-%m-%d",),
+    "MM/DD/YYYY": ("%m/%d/%Y", "%m/%d/%y"),
+    "DD/MM/YYYY": ("%d/%m/%Y", "%d/%m/%y"),
+}
+_THOUSANDS = re.compile(r"^\D*\d{1,3}(,\d{3})+(\.\d+)?$")
+
+
+async def _csv_form(request: Request):
+    """Read the form here: FastAPI's own parsing caps each field at 1 MB."""
+    form = await request.form(max_part_size=_MAX_CSV_BYTES)
+    text = form.get("csv_text")
+    if not isinstance(text, str) or not text:
+        raise HTTPException(422, "csv_text is required")
+    delimiter = form.get("delimiter") or ","
+    if len(delimiter) != 1 or delimiter in '\r\n"':
+        raise HTTPException(400, "Delimiter must be a single character")
+    return form, text, delimiter
+
+
+def _form_int(form, key: str, default=None):
+    value = form.get(key)
+    if value in (None, ""):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise HTTPException(422, f"{key} must be a whole number")
+
+
+def _csv_rows(text: str, delimiter: str) -> list[list[str]]:
     import csv
     import io
-    reader = csv.reader(io.StringIO(csv_text), delimiter=delimiter)
-    rows = []
-    headers = None
-    for i, row in enumerate(reader):
-        if i == 0:
-            headers = row
-        elif i <= 5:
-            rows.append(row)
-        else:
-            break
-    return {"headers": headers or [], "preview": rows, "total_rows": csv_text.strip().count("\n") + 1}
+    try:
+        reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+        return [row for row in reader if row]  # blank lines parse as empty rows
+    except csv.Error as e:
+        raise HTTPException(400, f"Could not parse CSV: {e}")
+
+
+def _csv_date(value: str, date_format: str) -> str:
+    for fmt in _CSV_DATE_FORMATS[date_format]:
+        try:
+            return datetime.strptime(value.strip(), fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+    raise ValueError(f"not a {date_format} date")
+
+
+def _csv_amount(value: str) -> float:
+    text = value.strip().replace("$", "").strip()
+    # A comma anywhere else is likely a decimal comma: don't guess.
+    if "," in text and not _THOUSANDS.match(text):
+        raise ValueError("ambiguous comma in amount")
+    amount = float(text.replace(",", ""))
+    if not math.isfinite(amount):
+        raise ValueError("amount is not a finite number")
+    return amount
+
+
+def _is_header(row: list[str], date_col: int, amount_col: int, date_format: str) -> bool:
+    """A header row has neither a readable date nor a readable amount."""
+    for col, parse in ((date_col, lambda v: _csv_date(v, date_format)),
+                       (amount_col, _csv_amount)):
+        if col < len(row):
+            try:
+                parse(row[col])
+                return False
+            except ValueError:
+                pass
+    return True
+
+
+@app.post("/api/csv/preview", summary="Parse CSV and preview first rows")
+async def csv_preview(request: Request, _auth: None = Depends(require_auth)):
+    _, csv_text, delimiter = await _csv_form(request)
+    rows = _csv_rows(csv_text, delimiter)
+    return {"headers": rows[0] if rows else [], "preview": rows[1:6],
+            "total_rows": csv_text.strip().count("\n") + 1}
 
 
 @app.post("/api/csv/import", summary="Import CSV transactions")
-async def csv_import(csv_text: str = Form(...), delimiter: str = Form(","),
-                     date_col: int = Form(0), desc_col: int = Form(1),
-                     amount_col: int = Form(2),
-                     account_id: int = Form(None), category_id: int = Form(None),
-                     date_format: str = Form("YYYY-MM-DD"),
-                     amount_positive: str = Form("positive"),
-                     profile_name: str = Form(None),
-                     _auth: None = Depends(require_auth)):
-    import csv
-    import io
-    from datetime import datetime as _dt
+async def csv_import(request: Request, _auth: None = Depends(require_auth)):
+    form, csv_text, delimiter = await _csv_form(request)
+    date_col = _form_int(form, "date_col", 0)
+    desc_col = _form_int(form, "desc_col", 1)
+    amount_col = _form_int(form, "amount_col", 2)
+    account_id = _form_int(form, "account_id")
+    category_id = _form_int(form, "category_id")
+    date_format = form.get("date_format") or "YYYY-MM-DD"
+    amount_positive = form.get("amount_positive") or "positive"
+    profile_name = form.get("profile_name")
+    if date_format not in _CSV_DATE_FORMATS:
+        raise HTTPException(400, "Unknown date format")
+    if min(date_col, desc_col, amount_col) < 0:
+        raise HTTPException(422, "Column numbers cannot be negative")
+
+    rows = _csv_rows(csv_text, delimiter)
+    if not rows:
+        return {"success": False, "message": "Empty CSV"}
+
+    # Get default account if not specified
+    accounts = await db.get_accounts()
+    if not account_id:
+        account_id = accounts[0]["id"] if accounts else None
+        if not account_id:
+            return {"success": False, "message": "No account specified and no accounts exist"}
+    elif account_id not in {a["id"] for a in accounts}:
+        raise HTTPException(404, "Account not found")
 
     # Save profile if requested
     if profile_name:
         await db.create_csv_profile(profile_name, delimiter, date_col, desc_col,
                                      amount_col, 1, date_format, amount_positive)
 
-    reader = csv.reader(io.StringIO(csv_text), delimiter=delimiter)
-    rows = [row for row in reader if row]  # blank lines parse as empty rows
-    if not rows:
-        return {"success": False, "message": "Empty CSV"}
+    if _is_header(rows[0], date_col, amount_col, date_format):
+        rows = rows[1:]
 
-    # Skip header if first row looks like headers
-    start = 1 if rows[0][0].isalpha() else 0
-
-    # Get default account if not specified
-    if not account_id:
-        accounts = await db.get_accounts()
-        account_id = accounts[0]["id"] if accounts else None
-    if not account_id:
-        return {"success": False, "message": "No account specified and no accounts exist"}
-
-    imported = 0
+    parsed = []
     skipped = 0
-    today = _dt.utcnow().strftime("%Y-%m-%d")
-
-    for row in rows[start:]:
+    for row in rows:
         try:
-            # Parse date
-            date_str = row[date_col].strip() if date_col < len(row) else today
-            if date_format == "MM/DD/YYYY" and "/" in date_str:
-                parts = date_str.split("/")
-                date_str = f"{parts[2]}-{parts[0]:0>2}-{parts[1]:0>2}"
-            elif date_format == "DD/MM/YYYY" and "/" in date_str:
-                parts = date_str.split("/")
-                date_str = f"{parts[2]}-{parts[1]:0>2}-{parts[0]:0>2}"
-
-            # Parse description
+            date_str = _csv_date(row[date_col], date_format)
             desc = row[desc_col].strip() if desc_col < len(row) else ""
-
-            # Parse amount
-            amount_str = row[amount_col].strip().replace("$", "").replace(",", "") if amount_col < len(row) else "0"
-            amount = float(amount_str)
-            if not math.isfinite(amount):
-                raise ValueError("amount is not a finite number")
-            if amount_positive == "absolute":
-                # Heuristic: negative if description contains certain keywords
-                neg_words = ["payment", "purchase", "debit", "fee", "charge", "withdrawal"]
-                if any(w in desc.lower() for w in neg_words):
-                    amount = -abs(amount)
-                elif amount > 0:
-                    amount = -abs(amount)  # Default to expense for absolute mode
-
-            # Determine type
-            tx_type = "income" if amount > 0 else "expense"
-
-            # Auto-categorize
-            cat_id = category_id
-            if not cat_id:
-                rule = await db.match_rule(desc)
-                if rule:
-                    cat_id = rule["category_id"]
-
-            await db.insert_transaction(
-                proposal_id=None, account_id=account_id, category_id=cat_id,
-                date=date_str, description=desc, amount=amount, tx_type=tx_type,
-            )
-            imported += 1
+            amount = _csv_amount(row[amount_col])
         except (ValueError, IndexError):
             skipped += 1
+            continue
+        if amount_positive == "absolute":
+            # Unsigned exports: every row is treated as money going out.
+            amount = -abs(amount)
+        parsed.append((date_str, desc, amount, "income" if amount > 0 else "expense"))
 
-    return {"success": True, "imported": imported, "skipped": skipped}
+    await db.import_transactions(account_id, category_id, parsed)
+    return {"success": True, "imported": len(parsed), "skipped": skipped}
 
 
 # ── Updated Dashboard with monthly trend ─────────────────────

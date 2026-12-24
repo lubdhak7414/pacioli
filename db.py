@@ -655,23 +655,47 @@ async def delete_rule(rule_id: int):
         )
 
 
-async def match_rule(description: str) -> Optional[dict]:
+async def match_rule(description: str, account_id: int = None) -> Optional[dict]:
     """Find a categorization rule matching the transaction description."""
     async with _conn() as db:
-        desc_lower = description.lower()
-        cursor = await db.execute(
-            "SELECT * FROM categorization_rules ORDER BY priority DESC, use_count DESC"
-        )
-        for row in await cursor.fetchall():
-            rule = dict(row)
-            if rule["pattern"] in desc_lower:
-                # Increment use count
-                await db.execute(
-                    "UPDATE categorization_rules SET use_count = use_count + 1 WHERE id = ?",
-                    (rule["id"],),
-                )
-                return rule
-        return None
+        return await _match_rule(db, description, account_id)
+
+
+async def _match_rule(db, description: str, account_id: int) -> Optional[dict]:
+    desc_lower = description.lower()
+    cursor = await db.execute(
+        """SELECT * FROM categorization_rules
+           WHERE account_id IS NULL OR account_id = ?
+           ORDER BY priority DESC, use_count DESC""",
+        (account_id,),
+    )
+    for row in await cursor.fetchall():
+        rule = dict(row)
+        if rule["pattern"] in desc_lower:
+            # Increment use count
+            await db.execute(
+                "UPDATE categorization_rules SET use_count = use_count + 1 WHERE id = ?",
+                (rule["id"],),
+            )
+            return rule
+    return None
+
+
+async def import_transactions(account_id: int, category_id: Optional[int],
+                              rows: list[tuple]):
+    """Insert (date, description, amount, type) rows in one transaction."""
+    async with _conn() as db:
+        for date, description, amount, tx_type in rows:
+            cat_id = category_id
+            if not cat_id:
+                rule = await _match_rule(db, description, account_id)
+                cat_id = rule["category_id"] if rule else None
+            await db.execute(
+                """INSERT INTO transactions
+                   (account_id, category_id, date, description, amount, type)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (account_id, cat_id, date, description, amount, tx_type),
+            )
 
 
 async def learn_rule(description: str, category_id: int):
@@ -995,13 +1019,20 @@ async def create_csv_profile(name: str, delimiter: str, date_col: int, desc_col:
                               date_format: str = "YYYY-MM-DD",
                               amount_positive: str = "positive") -> int:
     async with _conn() as db:
-        cursor = await db.execute(
+        # Saving under an existing name updates that profile.
+        await db.execute(
             """INSERT INTO csv_profiles
                (name, delimiter, date_col, desc_col, amount_col, has_header, date_format, amount_positive)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(name) DO UPDATE SET
+                 delimiter = excluded.delimiter, date_col = excluded.date_col,
+                 desc_col = excluded.desc_col, amount_col = excluded.amount_col,
+                 has_header = excluded.has_header, date_format = excluded.date_format,
+                 amount_positive = excluded.amount_positive""",
             (name, delimiter, date_col, desc_col, amount_col, has_header, date_format, amount_positive),
         )
-        return cursor.lastrowid
+        cursor = await db.execute("SELECT id FROM csv_profiles WHERE name = ?", (name,))
+        return (await cursor.fetchone())[0]
 
 
 async def delete_csv_profile(profile_id: int):
