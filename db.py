@@ -193,7 +193,28 @@ async def init_db():
             await db.execute("ALTER TABLE transactions ADD COLUMN exchange_rate REAL DEFAULT 1.0")
         except Exception:
             pass
+        await _migrate(db)
     await seed_personal_tables()
+
+
+async def _migrate(db):
+    """One-time data fixes, tracked with PRAGMA user_version."""
+    version = (await (await db.execute("PRAGMA user_version")).fetchone())[0]
+    if version >= 1:
+        return
+    # Older releases kept snapshots after an undo. The undone snapshot, and any
+    # taken between it and the undo, would now look like applied changes.
+    await db.execute("""
+        DELETE FROM ledger_snapshots WHERE id IN (
+            SELECT s.id
+            FROM audit_log a
+            JOIN ledger_snapshots u ON u.proposal_id = a.proposal_id
+            JOIN ledger_snapshots s
+              ON s.proposal_id = a.proposal_id
+              OR (s.id > u.id AND s.created_at <= a.executed_at)
+            WHERE a.action_index = -1
+        )""")
+    await db.execute("PRAGMA user_version = 1")
 
 
 async def insert_chat_message(role: str, content: str,
@@ -254,12 +275,23 @@ async def get_proposals(limit: int = 10, offset: int = 0) -> tuple[list[dict], i
         total = (await cursor.fetchone())[0]
         # Get page
         cursor = await db.execute(
-            """SELECT id, status, user_message, ai_reasoning, created_at
+            """SELECT id, status, user_message, ai_reasoning, created_at,
+                      EXISTS(SELECT 1 FROM audit_log a WHERE a.proposal_id = proposals.id
+                             AND a.action_index = -1) AS undone
                FROM proposals ORDER BY id DESC LIMIT ? OFFSET ?""",
             (limit, offset),
         )
         rows = await cursor.fetchall()
         return [dict(row) for row in rows], total
+
+
+async def get_audit_entries(proposal_id: int) -> dict[int, dict]:
+    """Audit rows of one proposal, keyed by action index (-1 marks an undo)."""
+    async with _conn() as db:
+        cursor = await db.execute(
+            "SELECT * FROM audit_log WHERE proposal_id = ?", (proposal_id,)
+        )
+        return {row["action_index"]: dict(row) for row in await cursor.fetchall()}
 
 
 async def approve_proposal_atomic(proposal_id: int) -> bool:

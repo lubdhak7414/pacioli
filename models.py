@@ -4,7 +4,7 @@ import re
 from enum import Enum
 from typing import Optional, Union
 
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class OperationType(str, Enum):
@@ -15,7 +15,8 @@ class OperationType(str, Enum):
 
 
 _DANGEROUS_FORMULA = re.compile(
-    r"\b(SYSTEM|EXEC|SHELL|CALL|OPEN|IMPORT|LINK)\b", re.IGNORECASE
+    r"\b(SYSTEM|EXEC|SHELL|CALL|OPEN|IMPORT|LINK|WEBSERVICE|FILTERXML|HYPERLINK|"
+    r"IMPORTDATA|IMPORTXML|RTD)\b", re.IGNORECASE
 )
 
 
@@ -67,6 +68,14 @@ class CellAction(BaseModel):
                 self.values = self.new_value
             if self.row_index is None or self.values is None:
                 raise ValueError("insert_row requires row_index and values (or new_value as list)")
+        # Only write_formula may create formulas, so they all pass its filter.
+        written = [self.new_value, *(self.values or []), *(self.values_2d or [])]
+        while written:
+            item = written.pop()
+            if isinstance(item, list):
+                written.extend(item)
+            elif isinstance(item, str) and item.startswith("="):
+                raise ValueError("Values must not start with =; use write_formula")
         return self
 
 
@@ -81,7 +90,7 @@ class Proposal(BaseModel):
     summary: str
     justification: str
     accounting_equation_check: EquationCheck
-    actions: list[CellAction]
+    actions: list[CellAction] = Field(min_length=1)
 
     @model_validator(mode="after")
     def enforce_debit_equals_credit(self):

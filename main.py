@@ -229,6 +229,7 @@ class ProposalDetail(BaseModel):
     created_at: str
     validation_notes: list[str] = []
     highlight_cells: dict[str, list[str]] = {}
+    undone: bool = False
 
 
 class ApprovalResponse(BaseModel):
@@ -363,6 +364,9 @@ async def chat(request: Request, chat_req: ChatRequest,
 
         try:
             validated = Proposal(**proposal_data)
+            actions = [a.model_dump() for a in validated.actions]
+            # Dry run, so the model can fix what approval would refuse.
+            ledger_engine.validate_actions(actions)
             last_error = None
             break
         except Exception as e:
@@ -391,10 +395,11 @@ async def chat(request: Request, chat_req: ChatRequest,
     warnings = fiscal_warnings(validated.actions)
 
     # ── Store proposal ────────────────────────────────────────────
+    ledger_engine.record_expected(actions)
     proposal_id = await db.create_proposal(
         user_message=clean_msg,
         ai_reasoning=validated.justification,
-        actions=[a.model_dump() for a in validated.actions],
+        actions=actions,
         validation_notes=warnings,
     )
 
@@ -454,10 +459,14 @@ async def get_proposal(proposal_id: int,
     if not proposal:
         raise HTTPException(404, "Proposal not found")
 
+    audit = await db.get_audit_entries(proposal_id)
     preview_actions = []
-    for act in proposal["actions"]:
+    for idx, act in enumerate(proposal["actions"]):
         old_val = act.get("old_value")
-        if act.get("cell_ref") and act["operation"] in ("write_cell", "write_formula"):
+        if proposal["status"] == "executed" and idx in audit:
+            # The live cell already holds the new value.
+            old_val = audit[idx]["old_value"]
+        elif act.get("cell_ref") and act["operation"] in ("write_cell", "write_formula"):
             wb = ledger_engine.get_workbook(data_only=True)
             try:
                 if act["sheet"] in wb.sheetnames:
@@ -489,6 +498,7 @@ async def get_proposal(proposal_id: int,
         created_at=proposal["created_at"],
         validation_notes=_parse_notes(proposal.get("validation_notes")),
         highlight_cells=highlight_cells,
+        undone=-1 in audit,
     )
 
 
@@ -496,7 +506,9 @@ def _audit_value(act: dict):
     for key in ("new_value", "formula", "values", "values_2d"):
         value = act.get(key)
         if value is not None:
-            return json.dumps(value) if isinstance(value, list) else value
+            if isinstance(value, list):
+                return json.dumps(value, ensure_ascii=False)
+            return value
     return None
 
 
@@ -519,7 +531,9 @@ async def approve_proposal(proposal_id: int,
         try:
             # The snapshot is captured inside the lock by execute_actions, so it is a
             # consistent pre-execution state for undo.
-            snapshot, change_log = ledger_engine.execute_actions(proposal["actions"])
+            old_values: list = []
+            snapshot, change_log = ledger_engine.execute_actions(
+                proposal["actions"], old_values)
         except ledger_engine.LockTimeout:
             # Nothing was written (the atomic save never ran); let the user retry.
             await db.reset_proposal_pending(proposal_id)
@@ -544,7 +558,8 @@ async def approve_proposal(proposal_id: int,
             action_index=idx,
             sheet=act.get("sheet", ""),
             cell_ref=act.get("cell_ref"),
-            old_value=act.get("old_value"),
+            old_value=(json.dumps(old_values[idx], ensure_ascii=False, default=str)
+                       if isinstance(old_values[idx], list) else old_values[idx]),
             new_value=_audit_value(act),
         )
     await db.insert_chat_message(
