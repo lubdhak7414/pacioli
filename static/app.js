@@ -113,7 +113,7 @@ function toggleTheme() {
   if (btn) btn.innerHTML = saved === "dark" ? "&#9728;" : "&#9789;";
 })();
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("/static/sw.js").catch(function() {});
+  navigator.serviceWorker.register("/sw.js").catch(function() {});
 }
 
 
@@ -985,15 +985,31 @@ setInterval(checkHealth, 60000);
 function toggleExportMenu() {
   var menu = document.getElementById("exportMenu");
   menu.classList.toggle("hidden");
-  // Inject auth key into download links
-  var key = getApiKey();
-  menu.querySelectorAll("a[href]").forEach(function(a) {
-    var url = new URL(a.getAttribute("href"), window.location.origin);
-    if (key) url.searchParams.set("key", key);
-    else url.searchParams.delete("key");
-    a.href = url.pathname + url.search;
-  });
 }
+
+// Downloads go through apiFetch: a plain link cannot send the API key.
+async function downloadFile(url) {
+  try {
+    var res = await apiFetch(url);
+    if (!res.ok) { showToast("Download failed", "error"); return; }
+    var match = /filename="?([^";]+)/.exec(res.headers.get("Content-Disposition") || "");
+    var link = document.createElement("a");
+    link.href = URL.createObjectURL(await res.blob());
+    link.download = match ? match[1] : "pacioli-download";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(function() { URL.revokeObjectURL(link.href); }, 1000);
+  } catch (e) {
+    showToast("Download failed", "error");
+  }
+}
+document.addEventListener("click", function(e) {
+  var link = e.target.closest && e.target.closest('a[href^="/api/"]');
+  if (!link) return;
+  e.preventDefault();
+  downloadFile(link.getAttribute("href"));
+});
 document.addEventListener("click", function(e) {
   var dropdown = document.getElementById("exportDropdown");
   var menu = document.getElementById("exportMenu");
@@ -1203,7 +1219,7 @@ async function showInteractiveReport(reportType, btn) {
 
 // ── Feature 2: Export Reports as CSV ───────────────────────
 function downloadReportCSV(reportType) {
-  window.open("/api/reports/" + reportType + "/csv", "_blank");
+  downloadFile("/api/reports/" + reportType + "/csv");
 }
 
 // ── Dashboard ───────────────────────────────────────────────

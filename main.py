@@ -3,6 +3,7 @@
 import ast
 import asyncio
 import contextvars
+import ipaddress
 import logging
 import json
 import math
@@ -187,6 +188,28 @@ async def block_cross_site_writes(request: Request, call_next):
             site = "cross-site"
     if request.method not in ("GET", "HEAD", "OPTIONS") and site in ("cross-site", "same-site"):
         return JSONResponse(status_code=403, content={"detail": "Cross-site request blocked."})
+    return await call_next(request)
+
+
+def _trusted_host(host: str) -> bool:
+    """A rebound DNS name is same-origin to the browser, so check the Host."""
+    try:
+        name = urlsplit("//" + host).hostname or ""
+        if name == "localhost" or name.endswith(".localhost") or name in config.ALLOWED_HOSTS:
+            return True
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
+
+@app.middleware("http")
+async def block_unknown_hosts(request: Request, call_next):
+    host = request.headers.get("host")
+    if not config.APP_PASSWORD and host and not _trusted_host(host):
+        return JSONResponse(status_code=403, content={
+            "detail": "Unknown host name. Add it to ALLOWED_HOSTS or set APP_PASSWORD."
+        })
     return await call_next(request)
 
 
@@ -764,6 +787,19 @@ async def get_transactions(limit: int = 50, search: str = "",
     return {"transactions": transactions}
 
 
+def _safe_cells(row: list) -> list:
+    """Stop spreadsheets running exported text as a formula."""
+    def safe(value):
+        if not isinstance(value, str) or not value.startswith(("=", "+", "-", "@", "\t", "\r")):
+            return value
+        try:
+            float(value)
+            return value
+        except ValueError:
+            return "'" + value
+    return [safe(v) for v in row]
+
+
 @app.get("/api/reports/{report_type}/csv", summary="Download report as CSV")
 async def download_report_csv(report_type: str,
                               _auth: None = Depends(require_auth)):
@@ -804,7 +840,7 @@ async def download_report_csv(report_type: str,
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(headers)
-    writer.writerows(data)
+    writer.writerows(_safe_cells(row) for row in data)
     output.seek(0)
     return StreamingResponse(
         iter([output.getvalue()]),
@@ -835,18 +871,18 @@ async def download_report_xlsx(report_type: str,
         ws.title = "Trial Balance"
         ws.append(["Account", "Name", "Debit", "Credit"])
         for r in report.get("rows", []):
-            ws.append([r["account"], r["name"], r["debit"], r["credit"]])
+            ws.append(_safe_cells([r["account"], r["name"], r["debit"], r["credit"]]))
         ws.append(["", "TOTAL", report["total_debit"], report["total_credit"]])
     elif internal_type == "income_statement":
         report = report_engine.income_statement()
         ws.title = "Income Statement"
         ws.append(["Account", "Name", "Amount"])
         for r in report.get("revenue", []):
-            ws.append([r["account"], r["name"], r["amount"]])
+            ws.append(_safe_cells([r["account"], r["name"], r["amount"]]))
         ws.append(["", "Total Revenue", report["total_revenue"]])
         ws.append([])
         for r in report.get("expenses", []):
-            ws.append([r["account"], r["name"], r["amount"]])
+            ws.append(_safe_cells([r["account"], r["name"], r["amount"]]))
         ws.append(["", "Total Expenses", report["total_expenses"]])
         ws.append(["", "Net Income", report["net_income"]])
     elif internal_type == "balance_sheet":
@@ -855,17 +891,17 @@ async def download_report_xlsx(report_type: str,
         ws.append(["Account", "Name", "Amount"])
         ws.append(["--- Assets ---", "", ""])
         for r in report.get("assets", []):
-            ws.append([r["account"], r["name"], r["amount"]])
+            ws.append(_safe_cells([r["account"], r["name"], r["amount"]]))
         ws.append(["", "Total Assets", report["total_assets"]])
         ws.append([])
         ws.append(["--- Liabilities ---", "", ""])
         for r in report.get("liabilities", []):
-            ws.append([r["account"], r["name"], r["amount"]])
+            ws.append(_safe_cells([r["account"], r["name"], r["amount"]]))
         ws.append(["", "Total Liabilities", report["total_liabilities"]])
         ws.append([])
         ws.append(["--- Equity ---", "", ""])
         for r in report.get("equity", []):
-            ws.append([r["account"], r["name"], r["amount"]])
+            ws.append(_safe_cells([r["account"], r["name"], r["amount"]]))
         ws.append(["", "Net Income", report["net_income"]])
         ws.append(["", "Total Equity", report["total_equity"]])
         ws.append(["", "Total L+E", report["total_liabilities"] + report["total_equity"]])
@@ -906,14 +942,14 @@ async def download_transactions_csv(_auth: None = Depends(require_auth)):
     writer.writerow(["Date", "Description", "Account", "Debit", "Credit", "Proposal"])
     for r in rows:
         parsed = _parse_transaction_row(r["new_value"] or "")
-        writer.writerow([
+        writer.writerow(_safe_cells([
             parsed.get("date", ""),
             parsed.get("description", "") or r["user_message"],
             parsed.get("account_name", "") or parsed.get("account", ""),
             parsed.get("debit", 0),
             parsed.get("credit", 0),
             r["proposal_id"],
-        ])
+        ]))
     output.seek(0)
     return StreamingResponse(
         iter([output.getvalue()]),
@@ -1196,12 +1232,12 @@ async def export_transactions_csv(_auth: None = Depends(require_auth)):
     writer = csv.writer(output)
     writer.writerow(["Date", "Description", "Account", "Category", "Amount", "Type", "Reference"])
     for tx in txs:
-        writer.writerow([
+        writer.writerow(_safe_cells([
             tx.get("date", ""), tx.get("description", ""),
             tx.get("account_name", ""), tx.get("category_name", ""),
             tx.get("amount", 0), tx.get("type", ""),
             tx.get("reference", ""),
-        ])
+        ]))
     output.seek(0)
     return StreamingResponse(
         iter([output.getvalue()]),
@@ -1329,12 +1365,12 @@ async def tax_export_csv(year: int = None, _auth: None = Depends(require_auth)):
     writer = csv.writer(output)
     writer.writerow(["Date", "Description", "Account", "Category", "Amount", "Type", "Tax Tag", "Notes"])
     for tx in txs:
-        writer.writerow([
+        writer.writerow(_safe_cells([
             tx.get("date", ""), tx.get("description", ""),
             tx.get("account_name", ""), tx.get("category_name", ""),
             tx.get("amount", 0), tx.get("type", ""),
-            tx.get("tag", "untagged"), tx.get("notes", ""),
-        ])
+            tx.get("tag") or "untagged", tx.get("notes", ""),
+        ]))
     output.seek(0)
     return StreamingResponse(
         iter([output.getvalue()]),
@@ -1574,6 +1610,12 @@ async def get_dashboard(_auth: None = Depends(require_auth)):
         "budgets": budget_status,
         "reminders": await db.get_reminders(),
     }
+
+
+@app.get("/sw.js", include_in_schema=False)
+async def service_worker():
+    # Served from the root: under /static/ it could never control the page.
+    return FileResponse("static/sw.js", media_type="application/javascript")
 
 
 @app.get("/", response_class=HTMLResponse)

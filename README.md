@@ -93,6 +93,7 @@ All config in `config.py`, overridable via env vars:
 | `GOOGLE_API_KEY` | _(required)_ | Gemini API key |
 | `AI_MODEL` | `gemini-3.1-flash-lite` | LLM model |
 | `APP_PASSWORD` | _(empty)_ | API auth (empty = disabled) |
+| `ALLOWED_HOSTS` | _(empty)_ | Host names accepted without `APP_PASSWORD`, besides `localhost` and IP addresses |
 | `DEFAULT_CURRENCY` | `USD` | Base currency for reports |
 | `FISCAL_YEAR` | `2026` | Out-of-period warnings |
 | `BACKUP_INTERVAL_HOURS` | `24` | Ledger backup frequency |

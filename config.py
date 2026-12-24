@@ -12,6 +12,10 @@ LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 TAX_RATE = float(os.getenv("TAX_RATE", "0.0"))
 FISCAL_YEAR = int(os.getenv("FISCAL_YEAR", "2026"))
 APP_PASSWORD = os.getenv("APP_PASSWORD", "")
+# Host names (besides localhost and IP addresses) accepted without APP_PASSWORD.
+ALLOWED_HOSTS = {
+    h.strip().lower() for h in os.getenv("ALLOWED_HOSTS", "").split(",") if h.strip()
+}
 AI_TIMEOUT = int(os.getenv("AI_TIMEOUT", "45"))
 MAX_INPUT_LENGTH = int(os.getenv("MAX_INPUT_LENGTH", "500"))
 CHAT_RATE_LIMIT = os.getenv("CHAT_RATE_LIMIT", "10/minute")

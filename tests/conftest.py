@@ -1,9 +1,14 @@
 """Shared pytest fixtures: a known in-memory ledger and isolated DB path."""
 
+import os
+
 import openpyxl
 import pytest
 
-import ledger_engine
+# TestClient sends "Host: testserver"; must be set before config is imported.
+os.environ["ALLOWED_HOSTS"] = "testserver"
+
+import ledger_engine  # noqa: E402
 
 
 def _build_ledger(path):
